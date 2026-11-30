@@ -19,7 +19,7 @@ The bit-perfect failure at 600 MHz is instrumentation cost, not audio.
 |---|---|---|---|
 | DATA ADC0 → I2S ADC DATA 0 | 53 | X1D34/1K | `XS1_PORT_1K` |
 | **DATA ADC1 → I2S ADC DATA 1** | **32** | **X1D13/1F** | **`XS1_PORT_1F`** (spare) |
-| DATA DAC0 → I2S DAC DATA 0 | 14 | X1D11/1D | `XS1_PORT_1C` |
+| DATA DAC0 → I2S DAC DATA 0 | 14 | X1D10/1C | `XS1_PORT_1C` |
 | LRCLK | 10 | X1D01/1B | `XS1_PORT_1B` |
 | BCLK | 9 | X1D00/1A | `XS1_PORT_1A` |
 

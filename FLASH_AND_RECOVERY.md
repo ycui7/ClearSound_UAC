@@ -46,36 +46,25 @@ not what the build expects, and flashing should stop there rather than proceed.
 ### 2. Over USB — DFU (field path, no probe attached)
 
 DFU is the path that must work for a field update: no debugger, no bench rig,
-just the USB cable. **Host-side tooling is not yet verified on this machine** —
-neither `xdfu` nor `dfu-util` is installed, and no DFU flash command is recorded
-anywhere in this repo, so any command line in a doc or script claiming to do DFU
-so far is unverified. First DFU run must therefore establish and record:
-
-- how the board enters the DFU/bootloader state (and whether that survives a
-  power cycle);
-- the USB ID the device presents in that state, confirmed with `lsusb`;
-- the exact flash command, and the erase/read-back that proves it landed.
-
-Until that is recorded, do not treat "DFU flashing" as available. Case 5 of the
-acceptance suite is the gate for it, and the owner's spec requires the DFU test to
-run **twice** on the same image — a first pass can succeed while leaving DFU
-itself damaged, so a single pass cannot certify the upgrade path.
+just the USB cable. `dfu-util` is installed on this machine (`/usr/bin/dfu-util`).
+Case 5 of the acceptance suite is the gate for DFU, and the owner's spec requires
+the DFU test to run **twice** on the same image — a first pass can succeed while
+leaving DFU itself damaged, so a single pass cannot certify the upgrade path.
 
 ### Not a flash: RAM load
 
-Every bench gate in this project runs images loaded into RAM via `xrun`
-(`rig/load_xe.sh`). That is how results are produced, and it deliberately is not
-proof about the flash: a RAM image does not exercise boot, QSPI, or the
-persistence partition. Any claim about a *flashed* build has to come from an
-image read back over `*IDN?` after `xflash`.
+RAM loads via `xrun` (`rig/load_xe.sh`) are for bring-up only, not for
+accept/reject verdicts: a RAM image does not exercise boot, QSPI, or the
+persistence partition, and bit-perfect results are only valid on a **flashed**
+image that boots by itself. Any claim about a *flashed* build has to come from an
+image read back over `*IDN?` after flashing.
 
 ## Recovery when a flash fails
 
 `xgdb` (and `xgdbserver`) are present in `~/XMOS-15.3.1/bin`, and JTAG access
 is the reason flashing is pre-authorised. Recovery sequence: attach over JTAG,
 confirm the device is reachable, then re-program the boot flash from the archived
-`.bin` — or from the last known-good release image, whose md5 is recorded in
-`release/RELEASE-2026.11.01.85.md` (`c8a210cd51cf1c4216e17849c72dbcd7`).
+`.bin` — or from the last known-good release image in `release/`.
 
 Two facts worth knowing before a recovery, both learned the hard way here:
 

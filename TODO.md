@@ -5,7 +5,7 @@ one commit per item, acoustic gate (rig mix + mute) after each.
 
 ## Features (added 2026-11-01)
 
-Status: ALL SIX DONE (2026-11-01), released as `v2026.11.01.85-346fe14`.
+Status: ALL SIX DONE (2026-11-01).
 Item 3's persistence is implemented AND verified on hardware (both builds) --
 it is no longer compiled out; see item 3 for the evidence and for the two legs
 still open (raw power cycle, trim survival across a DFU update).
@@ -101,8 +101,9 @@ still open (raw power cycle, trim survival across a DFU update).
    and put them behind a selective compile flag so release packages do not
    contain them at all — table entries *and* their callbacks, not just the
    table rows (unreferenced statics still cost flash and keep mailbox hooks
-   alive). The release build's command table must also shrink, so a stray
-   `DEBUG:` command answers -113 "Undefined header".
+   alive). The release build's command table must also shrink, so bench-only
+   `DEBUG:` commands answer -113 "Undefined header" (exception: `DEBUG:LOOPback`,
+   which ships in release per the 2026-11-05 directive in `AGENTS.md`).
    - Debug-only candidates (bench instrumentation added during bring-up):
      all `MIXer:*` proof-of-life counters (FRAMES/BUSY/TAIL/HWCfg/DACPeak),
      `DIAG:I2S?`/`DIAG:I2S:CLEAR`, `GENerator:VOLume?`, `GENerator:DOPpRObe?`,
@@ -176,13 +177,12 @@ the missing dependency. Items below are the dependencies.
    power-up. Needs: `POWER:TIMEout?` / `POWER:TIMEout <sec>`, a runtime
    timeout in `csd_power.c`, and a field in the QSPI journal record
    (`csd_trim_store.c`, bump `CSD_TRIM_REC_VERSION` and invalidate v1).
-2. **No persistence save command (case 4).** The journal read side is live
-   (`VOLume:TRIM:STATus?` = 1048576,1,1,197,0,2,2; writing -96,-24 counts
-   reads back -96,-24) but there is no header that commits a written pair to
-   flash. Add `PERSISTence:SAVE`. Case 04 then stops being a TODO.
-   Do not detect command existence by "did it time out" -- ask
-   `SYSTem:ERRor:NEXT?`, and drain the FIFO before trusting an entry: a stale
-   `-113` from an earlier probe once blamed the wrong command entirely.
+2. **Persistence partially implemented (case 4).** Trim sets journal immediately
+   and the journal read side is live (`VOLume:TRIM:STATus?`), but there is no
+   explicit `PERSISTence:SAVE` command yet. Do not detect command existence by
+   "did it time out" -- ask `SYSTem:ERRor:NEXT?`, and drain the FIFO before
+   trusting an entry: a stale `-113` from an earlier probe once blamed the wrong
+   command entirely.
 3. **L/R trim not independent (case 10, REAL FAIL).** Setting LEFT to -48
    counts (-6 dB) moved BOTH channels ~5.4 dB; RIGHT-only moved both ~6.0 dB.
    The case now dumps regs 0x0F/0x10 (channel volume) and 0x11..0x14 (master
@@ -209,10 +209,9 @@ the missing dependency. Items below are the dependencies.
    at all; if not, case 11 must be gated on hardware presence instead of
    failing forever. A distinct-value count cannot tell these apart -- a frame
    counter also has many distinct values.
-7. **DFU twice (case 5).** Gated behind `--allow-dfu`: flashing is not
-   authorised on this bench (owner directive 2026-11-05, RAM-only). Implement
-   flash -> verify audio -> flash again -> verify audio; the second pass is the
-   one that proves the new image's own DFU class still enumerates.
+7. **DFU twice (case 5).** Implement flash -> verify audio -> flash again ->
+   verify audio; the second pass is the one that proves the new image's own DFU
+   class still enumerates.
 8. **idle_power_cycle.py expectations vs the simplified sequences (case 14).**
    Rig reports "reg15/16 unchanged at T1 -- the down sequence did not run".
    Check whether `sequence_down()` still drives channel volume to the floor;
@@ -226,20 +225,14 @@ the missing dependency. Items below are the dependencies.
    route to the floor. Re-run the rig before restoring any step: the premise may
    simply have been stale.
 
-11. **Built-in mic: CLOSED AS SPEC'D, one live requirement.**
+11. **Built-in mic / capture path: CLOSED AS SPEC'D.**
+    The USB-C adapter is the stereo microphone used for acoustic loopback tests.
+    The ClearSound DAC's own capture/mic path is for reading the wire tap.
     OWNER SPEC (2026-11-05): mic data only during playback is ACCEPTABLE. The
     ADC has no control registers and streams when MCLK is up; its clock comes up
     with the codec, so before any host stream there is nothing to sample, and
     capture holding ONE distinct value across the buffer after a fresh load is
     the expected result -- digital zero, not a quiet mic, not a broken path.
-
-    REMAINING REQUIREMENT: with power saving DISABLED (`POWER:TIMEout -1`,
-    force-on) the mic must be ON -- non-constant data, no stream needed. Case 11
-    must assert the pair, never either half alone: (a) fresh load + no stream =>
-    constant output expected; (b) power-save off, or during/after playback =>
-    non-constant data above the quantisation floor, which a floating pin cannot
-    fake. Measured: fresh load/no stream = 1 distinct / 96,000; after playback =
-    ~11k distinct at -106 dBFS, still alive at t+1 s, t+8 s, t+18 s.
 
     Never gate the mic path on the idle power-down sequence: a register-less ADC
     cannot report a lost clock, it just sends zeros. Do not chase "mic silent at

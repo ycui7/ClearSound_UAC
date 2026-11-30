@@ -12,8 +12,8 @@ Sources:
 - `ACOUSTIC_LATCH_FINDINGS.md`, `I2S_LOOPBACK_HOOK.md`,
   `FLASH_AND_RECOVERY.md` — the premises and the measured traps.
 
-The suite has 15 case ids: 01, 02, 03, 04, 05, 06, 07, 07.1, 08, 09, 10, 11,
-12, 13, 14.
+The suite has 17 case ids: 01, 02, 03, 04, 05, 06, 07, 07.1, 08, 09, 10, 11,
+12, 13, 14, 15, 16.
 
 ## 1. How to run
 
@@ -281,8 +281,9 @@ adopted after a firmware reload.
 
 **Premises.**
 - The read side exists (`VOLume:TRIM:STATus?` answers).
-- A save command exists. Today none does, so the case returns TODO with the
-  live read-back printed. TODO is not a pass.
+- Persistence is partially implemented: trim sets journal immediately, but no
+  explicit save command exists yet, so the case returns TODO with the live
+  read-back printed. TODO is not a pass.
 - `load_xe.sh` works and prints `PROVEN`. Without it the flash value and the
   mailbox value cannot be separated, and the case is NOT-RUN.
 - The mailbox resets to 0 dB on reload. This is what makes the test valid: a
@@ -317,18 +318,12 @@ audio. The second pass is the requirement. A first pass can succeed while
 leaving the new image's own DFU class broken.
 
 **Premises.**
-- Host DFU tooling must exist. Neither `xdfu` nor `dfu-util` is installed on
-  this machine, and no DFU flash command is recorded in this repo. Any command
-  line in a document or script that claims to do DFU is unverified.
-- The first run must establish and record: how the board enters the DFU state
-  and whether that survives a power cycle; the USB ID it presents in that state,
-  confirmed with `lsusb`; and the exact flash command with the erase and
-  read-back that prove it landed.
+- `dfu-util` is installed on this machine (`/usr/bin/dfu-util`).
 - Flashing over the debug probe is a different path. `xflash` is the bench and
   recovery route, and it does not test DFU.
 
 **Known limitations.**
-- This case has never run. It is the only TODO in the current status.
+- This case has not yet been wired into `csd_suite.py` (TODO).
 - A DFU update is proven only by `*IDN?` after the reboot. A successful flash
   command proves nothing about which image runs.
 
@@ -406,7 +401,7 @@ the stream joins).**
   every one of those stages is pinned to the identity.
 - The first 1 s after the stream joins is excluded as a start ramp, and the
   gate prints both numbers so the two account for each other.
-- At 600 MHz the copy-based tap cannot service every frame. See section 19.
+- At 600 MHz the copy-based tap cannot service every frame. See section 20.
 - A skipped gate leg is VOID. The gate exits 0 when a leg did not run, so the
   suite treats an all-SKIP verdict as NOT-RUN.
 
@@ -571,10 +566,11 @@ moves only the right channel.
 - The trim registers are also the scratch registers of case 03. A case 03
   restore failure can leave a trim in place for this case.
 
-## 15. Case 11 — Built-in microphone returns data while audio plays
+## 15. Case 11 — Built-in microphone / wire-tap capture path returns data while audio plays
 
-**Asserts.** With power saving disabled, the DUT's built-in microphone
-delivers non-constant data while audio plays.
+**Asserts.** With power saving disabled, the DUT's capture path (used for
+reading the wire tap; the USB-C adapter is the stereo microphone used for
+acoustic loopback tests) delivers non-constant data while audio plays.
 
 **Measures.**
 - Interfaces: `POWER:TIMEout` over raw MIDI, ALSA playback to the DAC, ALSA
@@ -770,7 +766,7 @@ the frame clock the codec receives is set internally, the chip's own FIR comes
 out, and `128FS_MODE` follows from the `mClk == 128*fs` test.
 
 **Register reads must use the proven wire form** -- quoted base64 of the raw
-address byte (`REGister:READ? "AA=="` for reg 7). A plain `0x07` is rejected with
+address byte (`REGister:READ? "Bw=="` for reg 7). A plain `0x07` is rejected with
 `-101`, and a rejected reply base64-decodes to `b''`, which reads back as
 register value 0: a gate that cannot fail. See section 21.
 
@@ -782,18 +778,38 @@ after a successful enable.
 **Not yet run.** The power-cycle leg (step 4), and case 06 re-run with the option
 off to reconfirm the shipped path is untouched.
 
+## 19b. Case 16 — DSD over PCM (DoP): DSD64 and DSD128
+
+**Asserts.** DSD64 over 176.4 kHz PCM (`S32_LE`, `0x05`/`0xFA` markers in bits
+31..24) and DSD128 over 352.8 kHz PCM are detected as DoP, play a clean 1 kHz
+tone on the acoustic loopback, and transition cleanly back to PCM SRC streams.
+
+**Measures.**
+- Synthesize a 2nd-order sigma-delta 1 kHz sine wave at both −6 dBFS (0.5) and
+  −20 dBFS (0.1) modulation levels packed into DoP frames (176.4 kHz for DSD64,
+  352.8 kHz for DSD128).
+- Play to `hw:<dac>,0` (`S32_LE`, 2 ch) with host volume at unity (100%, so DoP
+  markers are not attenuated); capture 2 s on the bench stereo mic (`hw:3,0`,
+  `S24_3LE`, 48 kHz).
+- Follow with a 48 kHz PCM SRC leg to verify clean DSD → PCM transition.
+
+**Pass criterion.**
+- Peak frequency at 1000 Hz (±2 Hz) on both DSD64 and DSD128 at −6 dBFS and
+  −20 dBFS.
+- −20 dBFS level tracks ~14 dB below −6 dBFS.
+- Post-DSD 48 kHz PCM SRC leg passes the 40 dB clean-tone gate.
+
 ## 20. Current status (2026-11-06)
 
 Measured on the bench. These are results, not intentions.
 
-**At 800 MHz, on the flashed image: 14 PASS / 0 FAIL / 1 TODO.**
+**At 800 MHz, on the flashed image:**
 
-- The only TODO is case 05 (DFU). It has never run: no `xdfu` and no
-  `dfu-util` are installed, and no DFU command is recorded.
 - Case 06 measured `46,075,904/46,075,904 = 100.0000%` bit-exact. That number
   is from the gate after the scoring fix described in section 21.
-- Cases 11 and 14 passed, so that image answers `POWER:TIMEout?` and
-  `DEBUG:LOOPback?`. Image `.85` rejects both with `-113`.
+- Open TODOs remain in cases 04 (explicit save command), 05 (DFU double-flash),
+  07 (loadable bit-transparent DSP kernel), and 15 (power-cycle & case-06
+  re-check).
 
 **At 600 MHz: case 08 passes, case 06 fails, and the failure is the
 instrument.**
