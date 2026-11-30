@@ -35,9 +35,9 @@ extern "C" {
                         * generator FEATURE stays off in basic builds. */
 #if PCM_DSP_EN
 #include "csd_dsp.h"
-#ifdef CSD_UPSAMPLE_EN
-#include "csd_ups_block.h"     /* the upsampling DSP block engine: option + fabric surface */
-#ifdef CSD_UPS_ASYNC
+#ifdef CSD_SRC_EN
+#include "csd_src_block.h"     /* the upsampling DSP block engine: option + fabric surface */
+#ifdef CSD_SRC_ASYNC
 /* lib_xua audiohub's runtime USB->I2S ratio (xua_audiohub.xc). File scope:
  * xcc refuses function declarations in local scope. */
 void xua_csd_set_usb_ratio(unsigned r);
@@ -60,12 +60,12 @@ void xua_csd_set_usb_ratio(unsigned r);
 #include <print.h>
 #include <stdlib.h>
 
-/* REVERT(dp168 2026-11-13): CSD_UPS_ASYNC was only ever passed through the
- * phantom EXTRA_BUILD_FLAGS — every #ifdef CSD_UPS_ASYNC region in the app
+/* REVERT(dp168 2026-11-13): CSD_SRC_ASYNC was only ever passed through the
+ * phantom EXTRA_BUILD_FLAGS — every #ifdef CSD_SRC_ASYNC region in the app
  * and lib compiled OUT (verified: symbol table + link of both worlds).
  * Forcing it here, where the arm path lives. */
-#ifndef CSD_UPS_ASYNC
-#define CSD_UPS_ASYNC 1
+#ifndef CSD_SRC_ASYNC
+#define CSD_SRC_ASYNC 1
 #endif
 
 //#define SC_COLOR_DEBUG_OUTPUT
@@ -198,7 +198,7 @@ static unsigned host_muted = 0;
  * change or a mute from tile[1] cannot quietly undo the bypass. */
 static unsigned s_osf_want     = 0;   /* requested by the config option   */
 static unsigned s_osf_applied  = 0;   /* what reg 7 bit 3 actually holds  */
-/* Operator-disable latch. DIAG:UPSAMPLing:STATe 0 is the operator's LAST
+/* Operator-disable latch. DIAG:SRC:STATe 0 is the operator's LAST
  * explicit word: it must beat both the persisted journal (a lagged or failed
  * flash write left the old enable coming back through TRIM_UPS_GET) and the
  * board's own rate-change re-grant (DAC_UPS_SET(1,0) re-publishes
@@ -299,13 +299,29 @@ static inline void ES9219Q_REGREAD(unsigned reg, unsigned &val, client interface
     val = i2c.read_reg(ES9219Q_I2C_DEVICE_ADDR, reg, result);
 }
 
+/* Register-write log (see AUDIOHW_CMD_REGS_CLEAR/GET). Single choke point:
+ * every codec write in this file goes through ES9219Q_REGWRITE or the PLL
+ * variant below, so the ring is complete by construction. Bounded, no
+ * allocation, no blocking -- safe on the I2C server. */
+#define CSD_REGLOG_N 512u
+static unsigned s_reglog_r[CSD_REGLOG_N];
+static unsigned s_reglog_v[CSD_REGLOG_N];
+static unsigned s_reglog_n = 0u;
+static void reglog_put(unsigned r, unsigned v)
+{
+    const unsigned n = s_reglog_n;
+    if (n < CSD_REGLOG_N) { s_reglog_r[n] = r; s_reglog_v[n] = v; s_reglog_n = n + 1u; }
+}
+
 static inline void ES9219Q_REGWRITE(unsigned reg, unsigned val, client interface i2c_master_if i2c)
 {
+    reglog_put(reg, val);
     i2c.write_reg(ES9219Q_I2C_DEVICE_ADDR, reg, val);
 }
 
 static inline void ES9219Q_PLL_REGWRITE(unsigned reg, unsigned val, client interface i2c_master_if i2c)
 {
+    reglog_put(0x10000u | reg, val);      /* PLL/SYNC device, tagged */
     i2c.write_reg(ES9219Q_SYNC_I2C_DEVICE_ADDR, reg, val);
 }
 
@@ -529,6 +545,7 @@ static void vol_apply_all(client interface i2c_master_if i2c)
     vol_apply_digital(0, aCom, i2c);
     vol_apply_digital(1, aCom, i2c);
 }
+
 
 /* ---- Host-request appliers (chanend diet 2026-11-04): the two bodies the
  * c[] channel cases used to hold, extracted so the mailbox drain tick can
@@ -922,7 +939,22 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     break;
                 }
 #endif
-                if (cmd == AUDIOHW_CMD_PLLREGWR)
+                if (cmd == AUDIOHW_CMD_REGS_CLEAR)
+                {
+                    s_reglog_n = 0u;
+                }
+                else if (cmd == AUDIOHW_CMD_REGS_GET)
+                {
+                    unsigned idx;
+                    c[i] :> idx;
+                    const unsigned n = s_reglog_n;
+                    c[i] <: n;
+                    if (idx < n && idx < CSD_REGLOG_N) {
+                        c[i] <: s_reglog_r[idx];
+                        c[i] <: s_reglog_v[idx];
+                    } else { c[i] <: 0u; c[i] <: 0u; }
+                }
+                else if (cmd == AUDIOHW_CMD_PLLREGWR)
                 {
                     unsigned regAddr, regValue;
                     c[i] :> regAddr;
@@ -1050,9 +1082,9 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                      * WHY: AudioHwConfig asks this command for the upsampling
                      * intent on EVERY rate change (line ~1833), and it used to
                      * get only the flash store. So an operator enable was
-                     * erased at the next SET_INTERFACE: DIAG:UPSAMPLing:STATe 1
+                     * erased at the next SET_INTERFACE: DIAG:SRC:STATe 1
                      * set s_osf_want here and journalled, yet the next
-                     * config re-read a 0 store, csd_ups_set_enabled(0) ran, and
+                     * config re-read a 0 store, csd_src_set_enabled(0) ran, and
                      * xua_csd_set_usb_ratio(1) pinned the pacer to 1. Measured:
                      * a 192 kHz stream drains in 0.45 s and the ADC1 mic shows
                      * the tone at 2x with 77.6% zero wire slots -- one wire
@@ -1061,7 +1093,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                      * flash journal is untouched (no csd_trim_ups_set here), so
                      * nothing is persisted -- persistence stays deferred by
                      * owner directive. s_osf_want is 0 until an explicit
-                     * DIAG:UPSAMPLing:STATe 1, so shipping behaviour is
+                     * DIAG:SRC:STATe 1, so shipping behaviour is
                      * unchanged; it resets on reboot.
                      * 2026-11-10, two-clients fix: the OR term alone made the
                      * want bit un-clearable from the config path -- the board's
@@ -1592,7 +1624,7 @@ static inline void DAC_HWCFG_RATE(unsigned samFreq, unsigned forceLanded)
 /* The persisted option, fetched from the tile that owns the flash store. One
  * word, one round trip, taken at stream start -- never a bare read of the
  * tile[0] static from here. */
-static inline unsigned DAC_TRIM_UPS_GET(void)
+static inline unsigned DAC_TRIM_SRC_GET(void)
 {
     unsigned v = 0u;
     unsafe {
@@ -2056,7 +2088,7 @@ void csd_AudioHwInit(const csd_config_t &config)
  * engine reads it twice per COMPUTE BLOCK (once per frame_advance host
  * pairs) for its worst-burst witness -- cost irrelevant at that cadence. */
 extern /* the shim is called from C; give xcc a C-kind prototype */
-unsigned csd_ups_now(void)
+unsigned csd_src_now(void)
 {
     timer t;
     unsigned v;
@@ -2078,7 +2110,7 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
      * runs. Writer: audiohub core; reader: tile[1] SCPI. */
     csd_mb_note_hwcfg(samFreq, mClk);
 #endif
-#ifdef CSD_UPSAMPLE_EN
+#ifdef CSD_SRC_EN
     /* ---- internal rate force (owner directive 2026-11-07) ------------------
      * With the option on, the DAC runs at the family output rate regardless of
      * what the host is streaming. Nothing new is invented: this is the same
@@ -2098,17 +2130,32 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
      * Accepted side effect: MCLK feeds the whole I2S fabric, so the mic path is
      * retimed too. The owner has closed the ADC ("forget adc0"). */
     const unsigned host_hz = samFreq;
-    csd_ups_set_want(DAC_TRIM_UPS_GET());
+    /* PER-STREAM MODE, no operator intent: this function IS the setup window
+     * (the audiohub loop is stopped here and re-runs it on every rate change).
+     * Any host rate with a family gets the family wire rate; ratio 1 (384k /
+     * 352.8k) stays native by construction. */
+    {
+        const unsigned fam0 = (dsdMode == 0u) ? csd_src_expected_out_hz(host_hz) : 0u;
+        csd_src_set_mode(fam0 != 0u);
+        /* CODEC GRANT belongs to setup, with the mode -- but it is LEGAL ONLY
+         * AT RATIO 8 (48k -> 384k). ES9219Q reg 7 BYPASS_OSF means "the input
+         * is external 8x data", so at ratio 4/2 the modulators are starved and
+         * the analog output goes silent (board.xc AUDIOHW_CMD_UPS_SET says it
+         * plainly; bench 2026-11-29: 192k with a blind grant measured -70 dBFS
+         * on the mic while the wire carried the tone). Ratios 4 and 2 run the
+         * engine with the codec's own OSF left ON, which is legal and audible. */
+        csd_src_set_enabled(fam0 != 0u && host_hz == 48000u);
+    }
     /* Default: no fabric override. Cleared on every reconfiguration so a rate
-     * change that does NOT want the family rate can never inherit a stale wire
+     * change that does NOT need the family rate can never inherit a stale wire
      * rate from the previous stream. */
     xua_csd_set_fabric_force(0u);
-    if (csd_ups_get_want()) {
-        const unsigned fam = csd_ups_expected_out_hz(samFreq);
+    if (csd_src_get_mode() == CSD_SRC_MODE_SRC) {
+        const unsigned fam = csd_src_expected_out_hz(samFreq);
         if (fam != 0u) {
             samFreq = fam;                 /* what the codec and I2S see */
             mClk    = 128u * fam;          /* 49.152 MHz or 45.1584 MHz  */
-            /* Publish what we FORCED, so DIAG:UPSAMPLing:DIVider? can show it
+            /* Publish what we FORCED, so DIAG:SRC:DIVider? can show it
              * next to the curSamFreq/mClk/divide the audiohub actually
              * programmed the ports with. The four-way config (codec 384k,
              * ADC1 384k, USB out 48k, USB in 48k) is only real if BOTH agree;
@@ -2197,7 +2244,7 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
      * not). */
     DAC_HWCFG_RATE(samFreq, samFreq != host_hz ? 1u : 0u);
 
-#ifdef CSD_UPSAMPLE_EN
+#ifdef CSD_SRC_EN
     /* Re-apply the persisted option at every rate change, because a rate change
      * is exactly when the option becomes legal or illegal again. The codec
      * replies with what it ACCEPTED; the audio path mirrors that reply, never
@@ -2209,26 +2256,26 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
      * (family decision, ratio, bank selection) and the wire rate this
      * configuration actually installed (arming validation -- a wire rate
      * outside the host's family disarms rather than running at a non-integer
-     * ratio). CSD_UPS_OUT_HZ remains available as a build-time PIN for bench
+     * ratio). CSD_SRC_OUT_HZ remains available as a build-time PIN for bench
      * work (force one family, refuse the other); it does not decide the
      * normal case. */
-    csd_ups_note_stream_rate(host_hz);
-    const unsigned ups_fam = csd_ups_expected_out_hz(host_hz);
-#  ifdef CSD_UPS_OUT_HZ
-    const unsigned ups_wire = (ups_fam == (unsigned)CSD_UPS_OUT_HZ) ? ups_fam : 0u;
+    csd_src_note_stream_rate(host_hz);
+    const unsigned src_fam = csd_src_expected_out_hz(host_hz);
+#  ifdef CSD_SRC_OUT_HZ
+    const unsigned src_wire = (src_fam == (unsigned)CSD_SRC_OUT_HZ) ? src_fam : 0u;
 #  else
-    const unsigned ups_wire = ups_fam;
+    const unsigned src_wire = src_fam;
 #  endif
-    csd_ups_note_wire_rate(ups_wire);
+    csd_src_note_wire_rate(src_wire);
     /* 2026-11-09, ratio 2 bring-up: a non-family configuration must not tear
      * down a live family stream. Same reason as the rate refusal in
-     * csd_ups_note_stream_rate: the 384 kHz microphone re-config arrives here
-     * with no direction flag, and used to run csd_ups_set_enabled(0) +
+     * csd_src_note_stream_rate: the 384 kHz microphone re-config arrives here
+     * with no direction flag, and used to run csd_src_set_enabled(0) +
      * xua_csd_set_usb_ratio(1) under a playing 192 kHz stream (measured: ratio
      * pinned to 1, mic at tone x 2, one wire slot per host frame). While the
      * engine is armed, only a family input rate may change the codec grant or
      * the pacer. */
-    if (ups_fam != 0u || !csd_ups_armed()) {
+    if (src_fam != 0u || !csd_src_armed()) {
         /* The codec OSF bypass belongs to the RESAMPLER client, and its
          * tile[0] copy must follow the client in BOTH directions: mirror
          * intent with a grant when the force is active, and explicitly
@@ -2238,32 +2285,28 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
          * enabled reading 0 -- starved modulators, silence). The revoke
          * sends persist=0 and touches neither the journal nor the
          * operator-disable latch. */
-        if (csd_ups_get_want() && samFreq != host_hz)
-        {
-            /* OSF bypass is legal only at a true 8x wire stream (see
-             * DAC_UPS_SET). At other ratios the codec keeps its own FIR and
-             * the wire stream is ordinary PCM at the family rate: the
-             * engine's enable must NOT wait for a grant it will never get
-             * (the historical enabled:=applied mirror exists to stop the
-             * engine interpolating while a BYPASS-mode codec also
-             * interpolates -- double interpolation only exists in the
-             * bypass regime). REVERT with the ovr8 parameter. */
-            const unsigned ovr8 =
-                (host_hz != 0u && ups_wire == 8u * host_hz) ? 1u : 0u;
-            const unsigned applied = DAC_UPS_SET(1u, 0u, ovr8);
-            csd_ups_set_enabled(ovr8 ? applied : 1u);
-            /* 2026-11-11 late: the tap-disarm that used to sit here is
-             * REMOVED -- it starved the tap-echo instrumentation on exactly
-             * the ratio-2 legs under diagnosis (feedW/tap deltas frozen,
-             * probe_fc3 blind), and the B-leg mismatch clusters (~1500-frame
-             * periodic, constant count across 16x amplitude) persist with it
-             * in place, so it never was the hot-path culprit. */
-        }
-        else {
-            if (csd_ups_armed() || csd_ups_is_enabled())
-                (void)DAC_UPS_SET(0u, 0u, 0u);
-            csd_ups_set_enabled(0u);
-        }
+        /* GRANT/R EVOKE IS NOW UNCONDITIONAL (2026-11-29). Measured with the
+         * register-write log (DEBUG:DAC:LOG?): reg 7 was written 0xC8 -- OSF
+         * bypass SET -- on a NATIVE 384 kHz stream, and the previous else-branch
+         * had skipped the revoke because s_enabled was already 0 while the
+         * CODEC still held the bypass bit. The two disagreed, nothing ever
+         * cleared the bit, and every later stream played the documented
+         * "384 kHz silence". The codec bit is the truth of record: ask tile[0]
+         * on every configuration, in both directions. */
+        /* OSF BYPASS: NOT USED (measured 2026-11-29/30). With reg 7 bit 3 set
+         * the analog output is silent at every ratio -- including cases where
+         * the wire tap shows a full-scale tone and the engine runs at the right
+         * block rate -- and native 384 kHz plays only with the bit CLEAR. The
+         * chip therefore keeps its own oversampling filter, which the codec
+         * header calls the acoustically proven configuration.
+         *
+         * Also retired here: the unconditional revoke. csd_src_set_enabled(0)
+         * clears s_out_hz and sets s_bypass, which DISARMS the engine -- calling
+         * it on every configuration (the previous form of this block) is why a
+         * 48 kHz stream ran as passthrough with the resampler never engaging.
+         * Nothing grants and nothing revokes: the codec register is never
+         * touched from this path, and `enabled` stays 0 forever. */
+        (void)src_wire;
     }
     /* The wire is the pacer (owner directive 2026-11-08): tell the audiohub
      * loop to consume one host pair every `ratio` LRCLK frames, so the engine
@@ -2272,12 +2315,20 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
     {
         /* 2026-11-09: same guard -- a non-family re-config leaves the pacer
          * alone while a family stream is armed. */
-        if (ups_fam != 0u || !csd_ups_armed())
-#ifdef CSD_UPS_ASYNC
-            xua_csd_set_usb_ratio(csd_ups_is_enabled() && ups_wire != 0u
-                                  ? ups_wire / host_hz : 1u);
+        if (src_fam != 0u || !csd_src_armed())
+#ifdef CSD_SRC_ASYNC
+            /* PACER FOLLOWS THE MODE, NOT THE CODEC GRANT (2026-11-30).
+             * The grant is ratio-8-only and is refused at ratio 4/2, so keying
+             * the pacer to csd_src_is_enabled() pinned the ratio to 1 whenever
+             * the grant was absent -- measured: 48k stream, pacer 1, wire 384k,
+             * 60% zero slots and the tone 8x fast on the digital tap. The pacer
+             * must consume one host pair per `ratio` frames exactly when the
+             * engine owns the wire, which is the MODE. */
+            xua_csd_set_usb_ratio(csd_src_get_mode() == CSD_SRC_MODE_SRC
+                                  && src_wire != 0u
+                                  ? src_wire / host_hz : 1u);
 #else
-            (void)ups_fam;
+            (void)src_fam;
 #endif
     }
 #endif

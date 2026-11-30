@@ -1,4 +1,4 @@
-/* Host twin of the shipping resampler: compiles the REAL csd_ups_block.c
+/* Host twin of the shipping resampler: compiles the REAL csd_src_block.c
  * (fdhost doctrine, same as host_main.c #includes csd_dsp_fd.c), drives the
  * frozen 4-symbol contract exactly as lib_xua's audiohub loop does, and emits
  * the wire stream the DAC would put on I2S. This is where the bit-exact
@@ -8,7 +8,7 @@
  * stdin2 arg: --ratio R --in HZ --out HZ  (family-checked by the real code)
  * stdout: raw S32_LE interleaved pairs, wire frames (R words per host frame)
  *
- * Build: bash tools/dsp/ups_host/build.sh
+ * Build: bash tools/dsp/src_host/build.sh
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,9 +18,9 @@
 /* the app's XC shim for the 10 ns local timer: witness-only here (two reads
  * per block feed s_block_ticks_max); a free-running counter is honest for a
  * host twin that has no timer resource to claim. */
-unsigned csd_ups_now(void) { static unsigned t; return ++t; }
+unsigned csd_src_now(void) { static unsigned t; return ++t; }
 
-#include "csd_ups_block.c"
+#include "csd_src_block.c"
 
 int main(int argc, char **argv)
 {
@@ -32,18 +32,18 @@ int main(int argc, char **argv)
 
     /* Control plane in the same order the board uses at stream start:
      * rate note (loads the bank), wire note (arms), codec grant, want. */
-    csd_ups_note_stream_rate(in_hz);
-    csd_ups_note_wire_rate(out_hz);
-    csd_ups_set_enabled(1u);
-    csd_ups_set_want(1u);
-    if (!csd_ups_active()) {
+    csd_src_note_stream_rate(in_hz);
+    csd_src_note_wire_rate(out_hz);
+    csd_src_set_enabled(1u);
+    csd_src_set_want(1u);
+    if (!csd_src_active()) {
         fprintf(stderr, "twin refused: active=%u armed=%u in=%u out=%u "
-                        "refusals=%u\n", csd_ups_active(), csd_ups_armed(),
-                csd_ups_diag_in_hz(), csd_ups_diag_out_hz(),
-                csd_ups_diag_refusals());
+                        "refusals=%u\n", csd_src_active(), csd_src_armed(),
+                csd_src_diag_in_hz(), csd_src_diag_out_hz(),
+                csd_src_diag_refusals());
         return 3;
     }
-    const unsigned R = csd_ups_diag_in_hz() ? out_hz / in_hz : 0u;
+    const unsigned R = csd_src_diag_in_hz() ? out_hz / in_hz : 0u;
 
     int32_t in2[2];
     int32_t out_pair[2];
@@ -56,18 +56,18 @@ int main(int argc, char **argv)
     for (;;) {
         if (frame_no % R == 0u) {
             if (fread(in2, sizeof in2, 1, stdin) != 1) break;
-            csd_ups_feed(in2[0], in2[1]);
+            csd_src_feed(in2[0], in2[1]);
         }
         for (unsigned c = 0u; c < 2u; c++)
-            out_pair[c] = (int32_t)csd_ups_slot(c, 0);
+            out_pair[c] = (int32_t)csd_src_slot(c, 0);
         fwrite(out_pair, sizeof out_pair, 1, stdout);
         frame_no++;
     }
     fflush(stdout);
     fprintf(stderr, "twin done: frames=%u blocks=%u pops=%u/%u repeats=%u/%u "
-                    "refusals=%u\n", csd_ups_diag_frames(),
-            csd_ups_diag_blocks(), csd_ups_diag_pops(0), csd_ups_diag_pops(1),
-            csd_ups_diag_repeats(0), csd_ups_diag_repeats(1),
-            csd_ups_diag_refusals());
+                    "refusals=%u\n", csd_src_diag_frames(),
+            csd_src_diag_blocks(), csd_src_diag_pops(0), csd_src_diag_pops(1),
+            csd_src_diag_repeats(0), csd_src_diag_repeats(1),
+            csd_src_diag_refusals());
     return 0;
 }

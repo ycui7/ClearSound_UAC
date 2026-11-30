@@ -6,10 +6,10 @@
 unsigned g_csd_handoff_calls;   /* REVERT(dp172) */
 
 /* EXPERIMENT 11.11.31: the armed-upsampler flow-control wait (REVERT with
- * the tap). csd_ups_armed lives in csd_ups_block.c (same tile[?]; scalar C
+ * the tap). csd_src_armed lives in csd_src_block.c (same tile[?]; scalar C
  * linkage proven for this pattern). g_csd_eq_stalls counts wait timeouts:
  * a passing armed run reads 0. */
-extern unsigned csd_ups_armed(void);
+extern unsigned csd_src_armed(void);
 unsigned g_csd_eq_stalls;
 
 #define CSD_EQ_RING_LOG2 6
@@ -46,7 +46,7 @@ unsigned csd_eq_handoff(unsigned l, unsigned r)
         csd_eq_stage_r = r;
         csd_eq_pushed = 0u;
         /* EXPERIMENT 11.11.33 (REVERT with the tap): armed + !engaged is
-         * NOT permission to feed on this core. csd_ups_feed has one legal
+         * NOT permission to feed on this core. csd_src_feed has one legal
          * writer — the EQ task. During adoption/engage windows while the
          * upsampler client is armed, enqueue anyway (the task consumes
          * unconditionally once running: take_ready is a cursor compare, not
@@ -55,7 +55,7 @@ unsigned csd_eq_handoff(unsigned l, unsigned r)
          * flow-controls. Measured 11.12.8: leaving this path inline gave
          * feed_enter-blocks==1 and a frozen feed_in_pc — dual-writer
          * corruption of the fd FIR state within one adoption window. */
-        if (csd_ups_armed()) {
+        if (csd_src_armed()) {
             /* REVERT(csd-armed-passthrough 2026-11-28): flow-control the
              * ARMED band-off enqueue WITHOUT SPINNING. WHY: armed + preset 0
              * is now a steady state (csd_dsp.xc passes the pair here so the
@@ -92,7 +92,7 @@ unsigned csd_eq_handoff(unsigned l, unsigned r)
         g_csd_eq_overrun++;               /* qualification failure: must be 0 */
 #endif
         /* EXPERIMENT 11.11.31 (REVERT with the tap): while the upsampler
-         * client is ARMED, pass-through is not an option — csd_ups_feed has
+         * client is ARMED, pass-through is not an option — csd_src_feed has
          * exactly ONE legal writer core (the EQ task, csd_dsp.xc:1020); an
          * audio-core feed on the pass-through path makes two writers of the
          * fd FIR state and the task wedges inside fd_block_fir_compute
@@ -101,7 +101,7 @@ unsigned csd_eq_handoff(unsigned l, unsigned r)
          * for a slot, bounded; on timeout fall through (duty emergency,
          * visible via g_csd_eq_stalls). With the race gone the task keeps
          * up (38% duty) and this wait never spins. */
-        if (csd_ups_armed()) {
+        if (csd_src_armed()) {
             unsigned spins = 0u;
             while ((pend = wr_loc - rd) >= CSD_EQ_RING_LEN) {
                 if (++spins > 20000u) {             /* ~ms-scale bound */

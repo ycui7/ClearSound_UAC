@@ -5,12 +5,12 @@
  * audio DSP subordinate to the sample-rate converter): both this resampler
  * and the bass shelf run on lib_audio_dsp's fd_block_fir block engine
  * (AN02027), each with its own enable -- the resampler from trim /
- * DIAG:UPSAMPLing:STATe, the shelf from the DSP preset -- and neither
+ * DIAG:SRC:STATe, the shelf from the DSP preset -- and neither
  * gating the other. The per-function-call engine that lived here before is
  * deleted and stays deleted.
  *
  * Polyphase identity: an R-times upsampler is R same-rate convolutions. Each
- * phase filter of the bank (csd_ups_block_conf.h, emitted by
+ * phase filter of the bank (csd_src_block_conf.h, emitted by
  * tools/dsp/gen_ups_block.py through the vendor's fir_block_fd generator) is
  * fed the SAME host-rate input stream at frame_advance samples at a time; the
  * R outputs of a compute pass are de-interleaved into frame_advance*R wire
@@ -21,12 +21,12 @@
  * Cadence contract with lib_xua's audiohub loop (the loop that GENERATES
  * LRCLK in software -- nothing in it may block):
  *
- *   csd_ups_feed(l, r)  -- one host pair IN, at host-pair cadence (the weak
+ *   csd_src_feed(l, r)  -- one host pair IN, at host-pair cadence (the weak
  *       UserBufferManagement hook, once every `ratio` LRCLK frames). Inputs
  *       land in the frame ring; when frame_advance of them have arrived, the
  *       whole polyphase bank computes and pushes one block of wire words.
  *
- *   csd_ups_slot(ch, w) -- one wire slot OUT, at LRCLK cadence (the audiohub
+ *   csd_src_slot(ch, w) -- one wire slot OUT, at LRCLK cadence (the audiohub
  *       I2S output loop). PURE POP: load, index, decrement, counter, return.
  *       Returns w unchanged when the path is not active; on an empty ring it
  *       repeats the last pushed word (an honest repeat, never stale memory).
@@ -34,12 +34,12 @@
  * Words pass by value on purpose: no XC/C pointer-kind disagreement across
  * translation units, single machine word. The engine state has ONE writer --
  * the audio tile (frame hook + csd_AudioHwConfig); the diagnostic tile only
- * reads, plus csd_ups_set_want/set_enabled from SCPI commands, which is why
+ * reads, plus csd_src_set_want/set_enabled from SCPI commands, which is why
  * s_want goes through volatile-style publication like every other field the
  * audio thread reads.
  */
-#include "csd_ups_block.h"
-#include "csd_ups_block_conf.h"
+#include "csd_src_block.h"
+#include "csd_src_block_conf.h"
 #include "csd_eq_ring.h"   /* 11.11.39: arm posts a task re-adoption */
 #include <string.h>
 #include <stdint.h>
@@ -49,7 +49,7 @@
 
 /* ---- CSD_RELEASE: the shipping image is a GUARANTEED relay --------------
  * WHY (2026-11-16 release cut): the certified pass path is "engine not
- * armed": csd_ups_active()==0 makes csd_ups_slot() return every feed word
+ * armed": csd_src_active()==0 makes csd_src_slot() return every feed word
  * untouched, the producer thread sleeps 1 ms/pass and the board takes the
  * native-rate branch (no forced 384 k, no MCLK change, no codec OSF).
  * That path is bit-perfect by construction at every host rate. The release
@@ -82,7 +82,7 @@
  * resource). Two reads per BLOCK (once per frame_advance host pairs), used
  * for the worst-block-cost witness the bench needs to judge the compute
  * burst against the LRCLK budget -- cost irrelevant at that cadence. */
-extern unsigned csd_ups_now(void);
+extern unsigned csd_src_now(void);
 
 /* ---- option state (control plane) --------------------------------------
  * Runtime enable, DEFAULT OFF: shipping behaviour keeps the DAC's built-in
@@ -98,67 +98,78 @@ static unsigned s_refusals = 0u;
  * codec granted. Reading the persisted flash flag directly here would be a
  * cross-tile static read -- tile[1] fetches it over the channel at stream
  * start instead (csd_AudioHwConfig -> DAC_TRIM_UPS_GET). */
-static volatile unsigned s_want = 0u;
+/* AUTO-ON (owner directive 2026-11-29): the upsampler detects the host rate
+ * and runs with NO operator configuration -- nothing in the product sets the
+ * EQ or the upsampler state. Overridden only by an explicit SCPI write. */
+#ifndef CSD_SRC_AUTO_ENABLE
+#define CSD_SRC_AUTO_ENABLE 1u
+#endif
+/* PER-STREAM MODE (2026-11-29): resolved once in csd_AudioHwConfig while the
+ * audiohub loop is stopped, then read by the data path. There is no operator
+ * intent bit and no live transition: the product resamples whenever the host
+ * rate has a family, and ratio 1 (384k / 352.8k) is native by construction. */
+static volatile unsigned s_mode = CSD_SRC_MODE_NATIVE;
+/* AUTO-ENABLE (2026-11-30). The pre-refactor code worked because `want` was
+ * already 1 when the audiohub's fabric branch ran -- that branch runs BEFORE
+ * csd_AudioHwConfig, so a mode resolved inside AudioHwConfig is too late for
+ * it. `want` therefore stays a boot-time constant (1 = convert every family
+ * rate, no operator action); mode remains the data-path predicate. */
+static volatile unsigned s_want = 1u;
 /* Cold-path publisher for the armed-mic feed mailbox in csd_dsp.xc (see the
  * feed block there): every gate input (s_want/s_enabled/s_out_hz/s_bypass/
- * ups_phases/s_tap) mutates only behind a function that calls this, so the
+ * src_phases/s_tap) mutates only behind a function that calls this, so the
  * UBM hot path never reaches into this file. Definition below (needs
- * csd_ups_active). REVERT with the feed. */
-static void csd_ups_push_feed_owner(void);
-static void ups_reconfigure(unsigned site); /* wrapper defined with the publisher */
+ * csd_src_active). REVERT with the feed. */
+static void csd_src_push_feed_owner(void);
+static void src_reconfigure(unsigned site); /* wrapper defined with the publisher */
 /* REVERT(s15-diag): per-site reconfigure attribution (periodic ring-reset hunt). */
 static unsigned s_rc_total, s_rc_site[4], s_rc_last;
 /* EXPERIMENT 11.11.34: arm-generation handoff (REVERT with the tap).
- * ups_fidx survives across streams (only ups_reconfigure resets it), so a
+ * src_fidx survives across streams (only src_reconfigure resets it), so a
  * newly armed stream started its 128-frame block grid at an unknown phase
  * — the oracle could not reproduce it. The AUDIO core performs the reset
  * itself on the first armed feed after each arm (single-writer preserved:
  * SCPI only bumps the generation counter). */
+/* Configuration generation: bumped by csd_src_set_mode() only. The bench probes
+ * compare it to detect "the engine was reconfigured under me". It is NOT a
+ * data-path reset trigger any more -- that reset re-seeded the cursors after
+ * the producer had pushed and left the first stream of an idle arm silent. */
 static volatile unsigned s_arm_gen  = 0u;
-static unsigned          s_arm_seen = 0xFFFFFFFFu;
 
-void     csd_ups_set_want(unsigned w)
+void csd_src_set_mode(unsigned m)
 {
-#if CSD_REL
-    /* RELEASE: arming is refused at the single point of intent, and the call
-     * still runs the DISARM body below (s_want <- 0, the no-op EQ post, the
-     * feed-owner publish) -- the exact bookkeeping the certified image
-     * executes at boot. A persisted flash trim (DAC_TRIM_UPS_GET) or a
-     * DIAG:UPSAMPLing:STATe 1 write therefore lands here as a disarm: the
-     * board never forces a wire rate and the engine never arms. */
-    w = 0u;
-#endif
+    const unsigned n = m ? CSD_SRC_MODE_SRC : CSD_SRC_MODE_NATIVE;
+    if (n == s_mode) return;
+    s_mode = n;
+    s_arm_gen++;                     /* configuration generation (bench probes) */
+    csd_src_push_feed_owner();
+}
+unsigned csd_src_get_mode(void) { return s_mode; }
+
+/* DEPRECATED shims: the SCPI surface still speaks "want" for the bench. A write
+ * is a MODE request, applied at the next stream setup; nothing is armed live. */
+void csd_src_set_want(unsigned w)
+{
     s_want = w ? 1u : 0u;
-                                        if (w) s_arm_gen++;
-                                        /* 11.11.39 (REVERT-tagged bisect): every
-                                         * arm/disarm posts a no-op EQ config so
-                                         * the task runs its full PAUSE -> drain
-                                         * -> RESUME -> engage adoption: the
-                                         * consumer cursors rebase to the
-                                         * producer, no stale backlog can outlive
-                                         * a stream, and a starved/mis-cursored
-                                         * task is revived. Same path a PRESet
-                                         * change uses; stream-safe by design. */
-                                        csd_eq_cfg_post(csd_eq_cfg_on_get(),
-                                                        csd_eq_cfg_idx_get());
-                                        csd_ups_push_feed_owner();
+    s_arm_gen++;
+    csd_src_push_feed_owner();
+    csd_src_set_mode(w);          /* an explicit write also drives the mode */
 }
-unsigned csd_ups_get_want(void)
-{
-#if CSD_REL
-    return 0u;      /* RELEASE: the board's one read of "should I force the
-                     * fabric rate" answers never. */
-#else
-    return s_want;
-#endif
-}
+/* Read by the audiohub's FABRIC branch, which runs before AudioHwConfig, so it
+ * must answer from the boot-time intent -- not from a mode resolved later. */
+unsigned csd_src_get_want(void) { return s_want; }
+
+/* The intent-bit machinery (arm generation bump on every write, no-op EQ post
+ * to rebase the task cursors, release veto) is gone with s_want. A mode change
+ * is applied at the next stream setup, where the hub is stopped and the task's
+ * cursors are re-based by reconfigure itself. */
 
 /* Family map -- THE one source of truth for "host rate -> forced family wire
  * rate". lib_xua's audiohub (ConfigAudioPorts fabric decision) and the board
  * (MCLK choice, forced-divider write) both read it here, so the interpolator
  * and the MCLK the codec sees cannot disagree; that agreement is what makes
  * an 8x rate error impossible rather than merely unlikely. */
-unsigned csd_ups_expected_out_hz(unsigned in_hz)
+unsigned csd_src_expected_out_hz(unsigned in_hz)
 {
     switch (in_hz) {
     case 48000u:
@@ -194,20 +205,20 @@ static unsigned ratio_for(unsigned in_hz)
  * there in dp77 and immediately became readable by the diag core); plain
  * statics were per-core views — the root cause of the dp113-dp119 capture
  * blindness (same address, different bytes). Array-pointer typedefs keep
- * every ups_q[c][i] / ups_blob[p][c][i] usage unchanged. */
-static int32_t         (*ups_blob)[2][CSD_UPS_MAX_DATA_WORDS];
-static fd_fir_data_t   (*ups_data)[2];
-static fd_fir_filter_t *ups_filter;
+ * every src_q[c][i] / src_blob[p][c][i] usage unchanged. */
+static int32_t         (*src_blob)[2][CSD_SRC_MAX_DATA_WORDS];
+static fd_fir_data_t   (*src_data)[2];
+static fd_fir_filter_t *src_filter;
 /* The compute emits at most td_block_length + 1 samples; the valid window
  * starts at frame_overlap. +8 headroom, aligned like every fd buffer. */
-static int32_t         *ups_scratch;   /* heap, 8-aligned */
+static int32_t         *src_scratch;   /* heap, 8-aligned */
 
 /* Input frame ring: frame_advance host pairs, then the bank computes. */
-static int32_t         (*ups_in)[CSD_UPS_FRAME_ADVANCE];
-#define ups_fidx  (ups_st->fidx)
+static int32_t         (*src_in)[CSD_SRC_FRAME_ADVANCE];
+#define src_fidx  (src_st->fidx)
 
 /* Wire delivery ring: TWO blocks (frame_advance * max ratio, doubled --
- * see csd_ups_block_conf.h) words per channel. Blocks are pushed whole
+ * see csd_src_block_conf.h) words per channel. Blocks are pushed whole
  * into alternating halves at the block boundary and drained one pop per
  * wire slot, so the pop always has the previous block while the next
  * computes (session 14). Power-of-two size: the pop is a mask, never a
@@ -217,15 +228,15 @@ static int32_t         (*ups_in)[CSD_UPS_FRAME_ADVANCE];
  * heap block, exactly where the committed image had it -- every ratio below
  * MAX streams through it with the committed mask, base and seed, and every
  * other region keeps its committed offset. The EXTENDED ring (2 x
- * CSD_UPS_RING_WORDS) is appended at the END of the allocation and is used
- * ONLY at R == CSD_UPS_MAX_RATIO, the one ratio that needs four blocks in
+ * CSD_SRC_RING_WORDS) is appended at the END of the allocation and is used
+ * ONLY at R == CSD_SRC_MAX_RATIO, the one ratio that needs four blocks in
  * flight. Growing the physical ring in place perturbed ratio 4 (a shared
  * heap-layout coupling, measured across three images), so R=8's growth must
  * not move anything R<8 reads. */
-#define CSD_UPS_RING_CERT_WORDS (2u * CSD_UPS_FRAME_ADVANCE * CSD_UPS_MAX_RATIO)
-static int32_t         (*ups_q)[CSD_UPS_RING_WORDS];
-static int32_t         (*ups_q_cert)[CSD_UPS_RING_CERT_WORDS];
-static int32_t          *ups_qp[2];   /* ACTIVE per-channel ring base */
+#define CSD_SRC_RING_CERT_WORDS (2u * CSD_SRC_FRAME_ADVANCE * CSD_SRC_MAX_RATIO)
+static int32_t         (*src_q)[CSD_SRC_RING_WORDS];
+static int32_t         (*src_q_cert)[CSD_SRC_RING_CERT_WORDS];
+static int32_t          *src_qp[2];   /* ACTIVE per-channel ring base */
 /* pushn: blocks committed since the last ring reset (double-buffer region
  * parity + the pop-side lead gate). pushov: capacity-backoff bound hits.
  * HEAP, not static: the pop-side reader runs on the wire/producer core,
@@ -252,24 +263,26 @@ typedef struct { unsigned fidx, phases, rd[2], occ[2]; int32_t last[2];
                   * by construction, independent of cross-core ordering.
                   * Still inside the 16-word UPS_SCAL region: 12 words used,
                   * no heap layout change. */
-                 unsigned filled, popped[2]; } ups_st_t;
-static ups_st_t        *ups_st;   /* shared-heap scalars (dp121) */
-#define ups_rd    (ups_st->rd)
-#define ups_pushn (ups_st->pushn)
-#define ups_pushov (ups_st->pushov)
-#define ups_occ   (ups_st->occ)
-/* REVERT(dp206): exact cross-core occupancy (see ups_st_t). Single-writer
+                 unsigned filled, popped[2]; } src_st_t;
+static src_st_t        *src_st;   /* shared-heap scalars (dp121) */
+#define src_rd    (src_st->rd)
+#define src_pushn (src_st->pushn)
+#define src_pushov (src_st->pushov)
+#define src_occ   (src_st->occ)
+/* REVERT(dp206): exact cross-core occupancy (see src_st_t). Single-writer
  * counters; the difference is order-independent. */
-#define ups_filled  (ups_st->filled)
-#define ups_popped  (ups_st->popped)
-static inline unsigned ups_occ_of(unsigned c)
-{   return (unsigned)(ups_filled - ups_popped[c]); }
-#define ups_last  (ups_st->last)
+#define src_filled  (src_st->filled)
+#define src_popped  (src_st->popped)
+unsigned g_csd_fq0_addr = 0u, g_csd_fq1_addr = 0u, g_csd_fmask = 0u;
+unsigned g_csd_ffilled = 0u, g_csd_frd = 0u, g_csd_fpop = 0u;
+static inline unsigned src_occ_of(unsigned c)
+{   (void)c; return (unsigned)(src_filled - g_csd_fpop); }
+#define src_last  (src_st->last)
 
 static unsigned        s_in_hz;            /* host stream rate          */
 static unsigned        s_out_hz;           /* confirmed wire rate, 0 = never armed */
 static unsigned        s_bypass;           /* 1 => path refused, frame untouched */
-#define ups_phases (ups_st->phases)       /* active bank size R, 0 = none */
+#define src_phases (src_st->phases)       /* active bank size R, 0 = none */
 static unsigned        s_ratio_shift;      /* log2(R): stride in the push */
 
 /* diagnostics */
@@ -302,7 +315,7 @@ static unsigned        s_blocks;           /* bank computes run          */
 /* Session 14 (2026-11-14) double-buffered delivery: blocks alternate
  * between the two halves of the (2 x FA x MAX_RATIO)-word ring, so the
  * pop stream always has the previous block to drain while the next one
- * computes. The counters live in ups_st (heap): pop-side reader core vs
+ * computes. The counters live in src_st (heap): pop-side reader core vs
  * committing writer core -- dp121 rule, plain statics are NOT shared. */
 static unsigned        s_block_ticks_max;  /* worst compute burst, 10 ns ticks */
 static unsigned        s_rate_calls, s_last_req_hz;
@@ -332,11 +345,11 @@ volatile unsigned s_pass_pm;
  * POPPED live word, honest repeat). */
 static int32_t s_ups_last[2];
 /* REVERT(dp208-leangate): producer-core mirrors of the two capture/halt
- * guards (see the /8 control-plane tick in csd_ups_pop_active). Refreshed
+ * guards (see the /8 control-plane tick in csd_src_pop_active). Refreshed
  * once per 8 pops, so the per-pop path tests a register instead of loading a
  * cross-tile global. */
 static unsigned ht_c = 0u, rc_c = 0u;
-/* REVERT(bp31): mic-frame-aligned mirror FIFO (see csd_ups_block.h). The pop
+/* REVERT(bp31): mic-frame-aligned mirror FIFO (see csd_src_block.h). The pop
  * side is the ONLY writer and it writes one pair per host frame, at ring
  * phase 0 -- the same phase the 11.11.40 mailbox used, but now indexed
  * instead of latest-wins, so the mirror can emit pair k for host frame k
@@ -351,9 +364,9 @@ static unsigned   s_mir_k = 0u;    /* pairs published (writer-private) */
  * The invariant is the reserve at the point where the capacity guard admits
  * the next commit: at R = MAX one block is exactly a quarter of the ring, so
  * the session-16 rule (seed 3 there, 2 below) still holds and every ratio
- * keeps its certified behaviour -- see ups_ring_geometry. */
-static unsigned ups_ring_w = CSD_UPS_RING_WORDS;   /* EFFECTIVE ring words  */
-static unsigned ups_ring_mask = CSD_UPS_RING_WORDS - 1u;
+ * keeps its certified behaviour -- see src_ring_geometry. */
+static unsigned src_ring_w = CSD_SRC_RING_WORDS;   /* EFFECTIVE ring words  */
+static unsigned src_ring_mask = CSD_SRC_RING_WORDS - 1u;
 
 /* Session 17b: the physical ring is sized for the DEEPEST ratio (4 x MAX
  * blocks -- the fix48 anti-starvation geometry), but the ring a given ratio
@@ -369,41 +382,41 @@ static unsigned ups_ring_mask = CSD_UPS_RING_WORDS - 1u;
  * Seed, cap and fill were numerically identical in both -- only the ring
  * words differed -- hence the per-ratio effective ring. At MAX the effective
  * ring is the whole physical ring, so the fix48 behaviour is untouched. */
-static void ups_ring_select(void)
+static void src_ring_select(void)
 {
-    if (!ups_q || !ups_q_cert) return;         /* pre-alloc */
+    if (!src_q || !src_q_cert) return;         /* pre-alloc */
     for (unsigned c = 0u; c < 2u; c++)
-        ups_qp[c] = (ups_ring_w > CSD_UPS_RING_CERT_WORDS)
-                  ? &ups_q[c][0] : &ups_q_cert[c][0];
+        src_qp[c] = (src_ring_w > CSD_SRC_RING_CERT_WORDS)
+                  ? &src_q[c][0] : &src_q_cert[c][0];
 }
 
-static void ups_ring_geometry(unsigned R)
+static void src_ring_geometry(unsigned R)
 {
-    const unsigned minw = 2u * CSD_UPS_FRAME_ADVANCE * CSD_UPS_MAX_RATIO;
-    const unsigned four = 4u * CSD_UPS_FRAME_ADVANCE * (R ? R : 1u);
+    const unsigned minw = 2u * CSD_SRC_FRAME_ADVANCE * CSD_SRC_MAX_RATIO;
+    const unsigned four = 4u * CSD_SRC_FRAME_ADVANCE * (R ? R : 1u);
     unsigned w = (four > minw) ? four : minw;
-    if (w > CSD_UPS_RING_WORDS) w = CSD_UPS_RING_WORDS;
-    ups_ring_w = w;              /* always a power of two, so the mask holds */
-    ups_ring_mask = w - 1u;
-    ups_ring_select();
+    if (w > CSD_SRC_RING_WORDS) w = CSD_SRC_RING_WORDS;
+    src_ring_w = w;              /* always a power of two, so the mask holds */
+    src_ring_mask = w - 1u;
+    src_ring_select();
 }
 
 /* Seed in BLOCKS of the effective ring, with the session-16 rule (seed 3
  * where one block is >= eff/4 -- i.e. at R = MAX, whose ring is exactly four
  * blocks -- and 2 elsewhere). Certified seeds: R=8 -> 3 (fix48), R=4 -> 3,
  * R=2 -> 2, R=1 -> 2. */
-static unsigned ups_lead_seed(void)
+static unsigned src_lead_seed(void)
 {
-    const unsigned fb = CSD_UPS_FRAME_ADVANCE * ups_phases;
+    const unsigned fb = CSD_SRC_FRAME_ADVANCE * src_phases;
     if (fb == 0u) return 2u;
-    const unsigned maxb = ups_ring_w / fb;
-    return (maxb >= 3u && fb >= ups_ring_w / 4u) ? 3u : 2u;
+    const unsigned maxb = src_ring_w / fb;
+    return (maxb >= 3u && fb >= src_ring_w / 4u) ? 3u : 2u;
 }
 
 /* (Re)load the bank for the current host rate and clear all streaming
  * state. Every caller is control plane: stream start, rate change, arm,
  * enable flip -- so the fd init loops are allowed here, never in the data
- * path. A geometry mismatch leaves the bank unloaded (ups_phases = 0),
+ * path. A geometry mismatch leaves the bank unloaded (src_phases = 0),
  * which refuses the frame rather than filtering at a wrong ratio. */
 /* probe statics defined at EOF (DP-window placement); visible here */
 extern volatile unsigned s_probe_on, s_probe_base, s_probe_popbase;
@@ -450,7 +463,7 @@ unsigned g_csd_eq_stage = 0, g_csd_eq_stage_t = 0;
 unsigned g_csd_eq_claim_rounds = 0, g_csd_eq_claim_exit = 0;
 unsigned g_csd_live_pop_in_commit = 0, g_csd_live_snap_freeze = 0;
 unsigned g_csd_live_in_feed = 0, g_csd_live_probe_popn = 0;
-extern unsigned csd_ups_now(void);
+extern unsigned csd_src_now(void);
 volatile unsigned s_witness_sp_slot, s_witness_sp_feed, s_witness_sp_snap; /* dp120 */
 volatile unsigned s_witness_stptr, s_witness_heapok, s_witness_fidx_cap, s_witness_winw0; /* dp122 */
 volatile unsigned s_snap_kabs, s_pop_clock_reset;
@@ -464,11 +477,11 @@ volatile unsigned s_snap_entry;      /* dp129: pass entries */   /* dp114b: pops
 #define CSD_SNAP_DUMP 520u   /* words of blob per bank: covers
                               * headers+bfp+td+prev_td+overlap (518 max) */
 #define CSD_SNAP_PER_BANK (CSD_SNAP_DUMP + 5u)  /* head, dump, td, bc, fa, pad */
-#define CSD_SNAP_RINGW (2u * CSD_UPS_RING_WORDS) /* delivery ring c-major */
+#define CSD_SNAP_RINGW (2u * CSD_SRC_RING_WORDS) /* delivery ring c-major */
 volatile unsigned s_probe_snap_body_crc, s_probe_snap_body_nz;         /* dp111 REVERT */
 volatile unsigned s_probe_ring_direct_crc, s_probe_ring_direct_nz;    /* dp113 REVERT */
-/* dp93 fq1: the feed side (task core) keeps writing fidx/ups_in/blob while
- * the pop-side snapshot copies — witnesses caught ups_fidx moving 71->99
+/* dp93 fq1: the feed side (task core) keeps writing fidx/src_in/blob while
+ * the pop-side snapshot copies — witnesses caught src_fidx moving 71->99
  * INSIDE the capture branch. There is no single-core instant for a
  * two-core engine: capture runs under a stop-the-world where the feed
  * core pauses at its entry point (one volatile load when unarmed). */
@@ -495,6 +508,15 @@ extern volatile unsigned s_probe_pop_n, s_probe_feed_n;
                                        * 4231) has its boundary feed
                                        * (row 4220) payloads captured */
 static unsigned (*s_probe_qpop1_buf)[CSD_PROBE_RING];  /* dp121: heap */
+/* BENCH RECORDER (2026-11-28): the heap probe rings fail on this board
+ * (probe_en=2, OOM), so FEED?/POP? always dumped nothing. These statics hold
+ * the first block pairs instead: s_xt_in = the host words the engine consumed
+ * (one row per host sample), s_xt_out = the words the engine emitted, in wire
+ * order. Written only by the feed task, read by the SCPI thread. */
+#define CSD_XT_ROWS 1024u            /* power of two: rolling capture */
+static int32_t  s_xt_in[CSD_XT_ROWS][2];
+static int32_t  s_xt_out[CSD_XT_ROWS][2];
+static unsigned s_xt_in_tot, s_xt_out_tot, s_xt_out_blk;   /* absolute row counters */
 volatile unsigned *s_probe_qpop1;                       /* = buf[1] after alloc */
 volatile unsigned s_probe_mis0, s_probe_mis1;  /* pop-vs-ring mismatches */
 volatile unsigned s_probe_preblocks;           /* s_blocks at origin     */
@@ -530,8 +552,8 @@ unsigned s_probe_datac = 0u;           /* blob[0][0][0] at compute entry    */
 unsigned s_probe_feedoff;              /* payload rows already in the seed  */unsigned s_probe_wchk;                   /* window checksum, task-maintained */
 unsigned s_probe_wchk_snap;              /* window checksum, pop core at snap  */
 unsigned s_probe_wchk_run;               /* running checksum at same instant */
-unsigned s_feedcalls_task;               /* csd_ups_feed calls from EQ task   */
-unsigned s_feedcalls_audio;              /* csd_ups_feed calls from audio path */
+unsigned s_feedcalls_task;               /* csd_src_feed calls from EQ task   */
+unsigned s_feedcalls_audio;              /* csd_src_feed calls from audio path */
 #define CSD_PROBE_EV 4608u            /* dp157: feed events outgrew 4096 with FRING 4608 */
 extern volatile int32_t (*s_probe_pop)[2];
 extern volatile int32_t (*s_probe_feed)[2];
@@ -539,9 +561,9 @@ extern volatile int32_t (*s_probe_feed)[2];
  * the board's cross-core-visible memory; every block is CONTENT-verified
  * (write/read pattern) before use — TRUTH #9: a non-NULL pointer is not
  * a buffer. 8-byte aligned for fd VPU access. */
-volatile unsigned ups_heap_fail;
-static unsigned ups_heap_ok;
-static void *ups_alloc(unsigned bytes)
+volatile unsigned src_heap_fail;
+static unsigned src_heap_ok;
+static void *src_alloc(unsigned bytes)
 {
     unsigned char *raw = (unsigned char *)malloc(bytes + 8u);
     if (!raw) return 0;
@@ -550,7 +572,7 @@ static void *ups_alloc(unsigned bytes)
     const unsigned n = bytes / 4u;
     for (unsigned i = 0u; i < n; i++) vw[i] = 0xA5A50000u ^ i;
     for (unsigned i = 0u; i < n; i++)
-        if (vw[i] != (0xA5A50000u ^ i)) { free(raw); ups_heap_fail++; return 0; }
+        if (vw[i] != (0xA5A50000u ^ i)) { free(raw); src_heap_fail++; return 0; }
     memset(a, 0, bytes);
     return a;
 }
@@ -561,69 +583,69 @@ static void *ups_alloc(unsigned bytes)
  * allocation cannot self-overlap. */
 /* dp124 REVERT: heap budget forced the allocation domain to the ratios
  * certification exercises (R<=2). Session 14 (2026-11-14) extends the
- * domain to R=8 for the ratio-4/8 armed gates; en_stat + ups_heap_total
+ * domain to R=8 for the ratio-4/8 armed gates; en_stat + src_heap_total
  * witnesses prove the heap fits on-device (a NULL would free-and-refuse,
  * never a partial state). */
 #define UPS_ALLOC_RATIO 8u
-#define UPS_BLOB_WORDS ((unsigned)UPS_ALLOC_RATIO * 2u * (CSD_UPS_MAX_DATA_WORDS + 640u))
+#define UPS_BLOB_WORDS ((unsigned)UPS_ALLOC_RATIO * 2u * (CSD_SRC_MAX_DATA_WORDS + 640u))
 #define UPS_SCAL 16u
-static unsigned *ups_mega;   /* raw handle (REVERT with the block) */
-volatile unsigned ups_heap_total;   /* dp126 witness: words requested */
+static unsigned *src_mega;   /* raw handle (REVERT with the block) */
+volatile unsigned src_heap_total;   /* dp126 witness: words requested */
 /* dp143: 4-word (16B) bump. The old even-word bump left region 8-byte
  * alignment dependent on the heap base parity: fine on the device, but
  * the xsim oracle heap can place scratch at 4 mod 8 -> vect compute
  * garbage (row-122 corruption, all words = 0x10 mod 2^20). The device
  * base was already 8-aligned, so shipping behavior is unchanged. */
-static unsigned ups_bump(unsigned w) { return (w + 3u) & ~3u; }
-static void ups_state_alloc(void)
+static unsigned src_bump(unsigned w) { return (w + 3u) & ~3u; }
+static void src_state_alloc(void)
 {
-    if (ups_heap_ok) return;
-    const unsigned wq = 2u * CSD_UPS_RING_WORDS;       /* R==MAX ring */
-    const unsigned wqc = 2u * CSD_UPS_RING_CERT_WORDS; /* certified    */
-    const unsigned wi = 2u * CSD_UPS_FRAME_ADVANCE;
+    if (src_heap_ok) return;
+    const unsigned wq = 2u * CSD_SRC_RING_WORDS;       /* R==MAX ring */
+    const unsigned wqc = 2u * CSD_SRC_RING_CERT_WORDS; /* certified    */
+    const unsigned wi = 2u * CSD_SRC_FRAME_ADVANCE;
     const unsigned wb = UPS_BLOB_WORDS;
     const unsigned wd = (unsigned)UPS_ALLOC_RATIO * 2u
-                        * (unsigned)(sizeof **ups_data / 4u);
+                        * (unsigned)(sizeof **src_data / 4u);
     const unsigned wf = (unsigned)UPS_ALLOC_RATIO
-                        * (unsigned)(sizeof *ups_filter / 4u);
-    const unsigned ws = CSD_UPS_MAX_TD_BLOCK_LENGTH + 8u;
+                        * (unsigned)(sizeof *src_filter / 4u);
+    const unsigned ws = CSD_SRC_MAX_TD_BLOCK_LENGTH + 8u;
     /* Session 17b: the delivery ring is allocated LAST on purpose. It is the
      * only region whose size scales with the physical ring (2 x RING_WORDS),
      * and it is the engine's only cross-task (producer pop vs EQ task feed)
      * shared state. Growing it in place shifted every compute buffer's
      * address by 16 KB and measurably perturbed the pop/feed phase at ratio 4
-     * (see ups_ring_geometry); keeping the compute regions at their certified
+     * (see src_ring_geometry); keeping the compute regions at their certified
      * offsets leaves that geometry bit-identical to the image being fixed. */
     unsigned total = 0u;
-    const unsigned oqc = total; total = ups_bump(total + wqc);
-    const unsigned oi = total;  total = ups_bump(total + wi);
-    const unsigned ob = total;  total = ups_bump(total + wb);
-    const unsigned oda = total; total = ups_bump(total + wd);
-    const unsigned of_ = total; total = ups_bump(total + wf);
-    const unsigned osc = total; total = ups_bump(total + ws);
-    const unsigned ost = total; total = ups_bump(total + UPS_SCAL);
-    const unsigned oq = total;  total = ups_bump(total + wq);
-    ups_heap_total = total;               /* dp126 witness */
-    unsigned *m = ups_alloc(total * 4u);
-    if (!m) { ups_heap_fail++; return; }
-    ups_mega = m;
-    ups_q_cert = (int32_t (*)[CSD_UPS_RING_CERT_WORDS])(m + oqc);
-    ups_q = (int32_t (*)[CSD_UPS_RING_WORDS])(m + oq);
-    ups_in = (int32_t (*)[CSD_UPS_FRAME_ADVANCE])(m + oi);
-    ups_blob = (int32_t (*)[2][CSD_UPS_MAX_DATA_WORDS])(m + ob);
-    ups_data = (fd_fir_data_t (*)[2])(m + oda);
-    ups_filter = (fd_fir_filter_t *)(m + of_);
-    ups_scratch = (int32_t *)(m + osc);
-    ups_st = (ups_st_t *)(m + ost);
-    ups_heap_ok = 1u;
-    ups_ring_select();
+    const unsigned oqc = total; total = src_bump(total + wqc);
+    const unsigned oi = total;  total = src_bump(total + wi);
+    const unsigned ob = total;  total = src_bump(total + wb);
+    const unsigned oda = total; total = src_bump(total + wd);
+    const unsigned of_ = total; total = src_bump(total + wf);
+    const unsigned osc = total; total = src_bump(total + ws);
+    const unsigned ost = total; total = src_bump(total + UPS_SCAL);
+    const unsigned oq = total;  total = src_bump(total + wq);
+    src_heap_total = total;               /* dp126 witness */
+    unsigned *m = src_alloc(total * 4u);
+    if (!m) { src_heap_fail++; return; }
+    src_mega = m;
+    src_q_cert = (int32_t (*)[CSD_SRC_RING_CERT_WORDS])(m + oqc);
+    src_q = (int32_t (*)[CSD_SRC_RING_WORDS])(m + oq);
+    src_in = (int32_t (*)[CSD_SRC_FRAME_ADVANCE])(m + oi);
+    src_blob = (int32_t (*)[2][CSD_SRC_MAX_DATA_WORDS])(m + ob);
+    src_data = (fd_fir_data_t (*)[2])(m + oda);
+    src_filter = (fd_fir_filter_t *)(m + of_);
+    src_scratch = (int32_t *)(m + osc);
+    src_st = (src_st_t *)(m + ost);
+    src_heap_ok = 1u;
+    src_ring_select();
 }
 
-static void ups_reconfigure_inner(void)
+static void src_reconfigure_inner(void)
 {
     if (s_probe_on) {          /* engine clean start: await first real feed */
         /* Recording starts ONLY at the first nonzero feed (hook in
-         * csd_ups_feed): prefill zeros must not consume the window. */
+         * csd_src_feed): prefill zeros must not consume the window. */
         s_rec_on = 0u;
         s_probe_reconfpop = s_pop_clock;
         s_probe_reconfigs++;
@@ -635,69 +657,73 @@ static void ups_reconfigure_inner(void)
 
     /* Session 17b: pick the effective ring for THIS ratio before any pop can
      * run against it (pop gate, push base and capacity guard all read it). */
-    ups_ring_geometry(R);
+    src_ring_geometry(R);
 
-    ups_state_alloc();
-    if (!ups_heap_ok || R > UPS_ALLOC_RATIO) { ups_phases = 0u; return; }
+    src_state_alloc();
+    if (!src_heap_ok || R > UPS_ALLOC_RATIO) { src_phases = 0u; return; }
     /* dp127: refuse THIS reconfigure by idling (phases=0 -> inactive),
      * never via s_bypass: the 48k arm-phase asks for R=8 and a sticky
      * bypass here poisoned the later 192k (R=2) arming (hz witnesses:
      * heap allocated + verified fine, bypass stuck at 1). */
 
-    ups_phases = 0u;
-    memset(ups_in, 0, 2u * CSD_UPS_FRAME_ADVANCE * 4u);
-    memset(ups_q, 0, 2u * CSD_UPS_RING_WORDS * 4u);
-    memset(ups_q_cert, 0, 2u * CSD_UPS_RING_CERT_WORDS * 4u);
+    src_phases = 0u;
+    memset(src_in, 0, 2u * CSD_SRC_FRAME_ADVANCE * 4u);
+    memset(src_q, 0, 2u * CSD_SRC_RING_WORDS * 4u);
+    memset(src_q_cert, 0, 2u * CSD_SRC_RING_CERT_WORDS * 4u);
     /* dp104: reconfigure had missed the compute scratch. With all-zero
      * input blocks the fd compute short-circuits on the ZERO_EXP sentinel
-     * and NEVER writes ups_scratch, so the push copied stale scratch words
+     * and NEVER writes src_scratch, so the push copied stale scratch words
      * straight into the delivery ring: measured on-device (qpop1 ch0)
      * 2122374088 / -963325592 / 0x80000001 where the clean-state oracle
      * emits zeros. Every other piece of engine state is epoch-cleared;
      * the scratch is state too. */
-    memset(ups_scratch, 0, (CSD_UPS_MAX_TD_BLOCK_LENGTH + 8u) * 4u);
-    ups_fidx = 0u;
-    ups_pushn = 0u;                   /* session 14: double-buffer parity */
-    ups_filled = 0u;                  /* REVERT(dp206): monotone occupancy */
+    memset(src_scratch, 0, (CSD_SRC_MAX_TD_BLOCK_LENGTH + 8u) * 4u);
+    src_fidx = 0u;
+    src_pushn = 0u;                   /* session 14: double-buffer parity */
+    src_filled = 0u;                  /* REVERT(dp206): monotone occupancy */
+    g_csd_ffilled = 0u; g_csd_frd = 0u; g_csd_fpop = 0u;
+    g_csd_fq0_addr = (unsigned)(uintptr_t)src_qp[0];
+    g_csd_fq1_addr = (unsigned)(uintptr_t)src_qp[1];
+    g_csd_fmask = src_ring_mask;
     for (unsigned c = 0u; c < 2u; c++) {
-        ups_rd[c] = 0u; ups_occ[c] = 0u; ups_last[c] = 0;
-        ups_popped[c] = 0u;
+        src_rd[c] = 0u; src_occ[c] = 0u; src_last[c] = 0;
+        src_popped[c] = 0u;
     }
-    if (R < 2u || R > CSD_UPS_MAX_RATIO) return;
+    if (R < 2u || R > CSD_SRC_MAX_RATIO) return;
 
     /* Bank index: the table is ordered {r2, r4, r8} (3 entries) and R is a
      * power of two, so log2(R)-1 == (R >> 2) maps {2,4,8} -> {0,1,2}.
      * The previous expression R/2-1 mapped them to {0,1,3}: ratio 8 read
-     * ONE PAST the end of csd_ups_banks[], its num_phases check failed on
-     * garbage, ups_phases stayed 0, every csd_ups_feed refused, and the
+     * ONE PAST the end of csd_src_banks[], its num_phases check failed on
+     * garbage, src_phases stayed 0, every csd_src_feed refused, and the
      * wire emitted host words untouched (zero-order hold). Measured on the
      * 2026-11-10 bench at 48k host: armed=1, ratio=8, blocks=0, pops=0,
      * refusals +233,725 over the stream -- a tone was audible ONLY as the
      * 8x-repeated host word. Ratios 4/2 were unaffected, which is why only
      * the ratio-8 lane never computed. Host-side test_ups_block.py walks
      * the array directly, so it could never see the C-side mis-indexing. */
-    const csd_ups_bank_t *bank = &csd_ups_banks[R >> 2u];
+    const csd_src_bank_t *bank = &csd_src_banks[R >> 2u];
     if (bank->num_phases != R) return;
     for (unsigned p = 0u; p < R; p++) {
-        const csd_ups_phase_t *ph = &bank->phases[p];
+        const csd_src_phase_t *ph = &bank->phases[p];
         /* add_data/compute must run in lock-step at frame_advance
          * granularity; refuse a bank whose generated geometry disagrees. */
-        if (ph->frame_advance != CSD_UPS_FRAME_ADVANCE) return;
-        if (ph->data_words > CSD_UPS_MAX_DATA_WORDS) return;
+        if (ph->frame_advance != CSD_SRC_FRAME_ADVANCE) return;
+        if (ph->data_words > CSD_SRC_MAX_DATA_WORDS) return;
         if (ph->td_block_length + 1u < ph->taps_per_block + ph->frame_advance)
             return;   /* valid-output window must cover frame_advance */
-        ups_filter[p].coef_blocks     = (bfp_complex_s32_t *)ph->coef_blocks;
-        ups_filter[p].td_block_length = ph->td_block_length;
-        ups_filter[p].block_count     = ph->block_count;
-        ups_filter[p].taps_per_block  = ph->taps_per_block;
+        src_filter[p].coef_blocks     = (bfp_complex_s32_t *)ph->coef_blocks;
+        src_filter[p].td_block_length = ph->td_block_length;
+        src_filter[p].block_count     = ph->block_count;
+        src_filter[p].taps_per_block  = ph->taps_per_block;
         for (unsigned c = 0u; c < 2u; c++) {
-            memset(ups_blob[p][c], 0, (unsigned)CSD_UPS_MAX_DATA_WORDS * 4u);
-            fd_block_fir_data_init(&ups_data[p][c], ups_blob[p][c],
+            memset(src_blob[p][c], 0, (unsigned)CSD_SRC_MAX_DATA_WORDS * 4u);
+            fd_block_fir_data_init(&src_data[p][c], src_blob[p][c],
                                    ph->frame_advance, ph->td_block_length,
                                    ph->block_count);
         }
     }
-    ups_phases = R;
+    src_phases = R;
     /* R is 2/4/8 from ratio_for(), so the stride is always a shift. */
     s_ratio_shift = (R == 8u) ? 3u : ((R == 4u) ? 2u : 1u);
 }
@@ -713,17 +739,21 @@ static void ups_reconfigure_inner(void)
  * (the mic's 384 kHz) is refused and counted rather than silently
  * disarming a playing stream. The mic rate is constant by design (same MCLK
  * as the DAC), so it must never drive the engine. */
-void csd_ups_note_stream_rate(unsigned hz)
+void csd_src_note_stream_rate(unsigned hz)
 {
     s_rate_calls++;
     s_last_req_hz = hz;
     if (hz == s_in_hz) return;
-    if (s_out_hz != 0u && !s_bypass && csd_ups_expected_out_hz(hz) == 0u) {
+    if (s_out_hz != 0u && !s_bypass && csd_src_expected_out_hz(hz) == 0u) {
         s_rate_rejects++;
         return;
     }
     s_in_hz = hz;
-    ups_reconfigure(0u);   /* REVERT(s15-diag): site = note_stream_rate change */
+    src_reconfigure(0u);   /* REVERT(s15-diag): site = note_stream_rate change */
+    /* NO per-stream arm bump: the arm-reset block clears the FD data state on
+     * every new arm generation, and doing that at each stream start leaves the
+     * first stream silent (measured). Arming is a boot/live event instead --
+     * see csd_src_auto_arm_tick(). */
 }
 
 /* Confirm the real wire rate the board configured. Two families are
@@ -731,24 +761,30 @@ void csd_ups_note_stream_rate(unsigned hz)
  * family the input rate is in: arming 44.1 kHz material at 384 kHz would be
  * a ratio of 8.708, not a filter setting, so the path is disabled rather
  * than run at a wrong rate. */
-void csd_ups_note_wire_rate(unsigned out_hz)
+void csd_src_note_wire_rate(unsigned out_hz)
 {
-    const unsigned want_out = csd_ups_expected_out_hz(s_in_hz);
+    const unsigned want_out = csd_src_expected_out_hz(s_in_hz);
     if (out_hz == 0u || (want_out != 0u && out_hz != want_out) ||
         (want_out == 0u && out_hz != 384000u && out_hz != 352800u)) {
         if (s_out_hz != 0u || !s_bypass) {
             s_out_hz = 0u; s_bypass = 1u;
-            ups_reconfigure(1u); /* REVERT(s15-diag): site = wire reject */
+            src_reconfigure(1u); /* REVERT(s15-diag): site = wire reject */
         }
+        /* The wire is NOT at this input's family rate: identity is the only
+         * honest answer (a wrong ratio is worse than no conversion). */
+        csd_src_set_mode(CSD_SRC_MODE_NATIVE);
         return;
     }
     if (s_out_hz != out_hz) {
         s_out_hz = out_hz; s_bypass = 0u;
-        ups_reconfigure(2u);     /* REVERT(s15-diag): site = wire accept */
+        src_reconfigure(2u);     /* REVERT(s15-diag): site = wire accept */
     }
+    /* Mode follows the RATIO, not the wire alone: 384k in / 384k wire is ratio 1
+     * and must stay native (identity, byte-exact, zero cost). */
+    csd_src_set_mode(ratio_for(s_in_hz) > 1u ? CSD_SRC_MODE_SRC : CSD_SRC_MODE_NATIVE);
 }
 
-void csd_ups_set_enabled(unsigned enable)   /* not 'on': reserved in XC */
+void csd_src_set_enabled(unsigned enable)   /* not 'on': reserved in XC */
 {
 #if CSD_REL
     /* RELEASE: the codec OSF grant is pinned to "not granted". The body then
@@ -760,24 +796,24 @@ void csd_ups_set_enabled(unsigned enable)   /* not 'on': reserved in XC */
     if (now != s_enabled) {
         s_enabled = now;
         /* The capture tap follows the resampler lifecycle: armed exactly
-         * when the client is enabled (csd_ups_slot early-returns unless
+         * when the client is enabled (csd_src_slot early-returns unless
          * active, so the tap cannot outlive the path it observes). */
-        csd_ups_tap_arm(now);
+        csd_src_tap_arm(now);
         if (!now) {
             /* Turning the resampler CLIENT off disarms it too: an armed-but-
-             * disabled engine lied on DIAG:UPSAMPLing:INFO? (armed=1 while the
+             * disabled engine lied on DIAG:SRC:INFO? (armed=1 while the
              * operator had just written STATe 0) and let the board's
-             * `!csd_ups_armed()` guards skip the enabled/pacer re-apply on a
+             * `!csd_src_armed()` guards skip the enabled/pacer re-apply on a
              * non-family re-config. The next legitimate arm re-runs
-             * csd_ups_note_wire_rate from the board's config path. */
+             * csd_src_note_wire_rate from the board's config path. */
             s_out_hz = 0u;
             s_bypass = 1u;
         }
-        ups_reconfigure(3u);          /* a mode switch is a stream restart;
+        src_reconfigure(3u);          /* a mode switch is a stream restart;
                                        * REVERT(s15-diag): site = set_enabled */
     }
 }
-unsigned csd_ups_is_enabled(void) { return s_enabled; }
+unsigned csd_src_is_enabled(void) { return s_enabled; }
 
 /* ---- data plane ---------------------------------------------------------
  */
@@ -787,17 +823,28 @@ unsigned csd_ups_is_enabled(void) { return s_enabled; }
  * at the family rate (armed, no refusal) and a bank is loaded. The DSP
  * client is NOT gated on this (owner directive 2026-11-10, one block engine
  * / two independent clients): csd_dsp_frame runs the shelf on every host
- * rate and feeds the pair here; csd_ups_slot pops only when this is 1. */
-unsigned csd_ups_active(void)
+ * rate and feeds the pair here; csd_src_slot pops only when this is 1. */
+unsigned csd_src_active(void)
 {
 #if CSD_REL
-    /* RELEASE: THE relay guarantee. csd_ups_slot() == "return w" and the
+    /* RELEASE: THE relay guarantee. csd_src_slot() == "return w" and the
      * producer thread idles at 1 ms/pass, so the wire carries the host
      * words verbatim at every rate. */
     return 0u;
 #else
-    return (ups_heap_ok != 0u && s_want && s_enabled && s_out_hz != 0u
-            && !s_bypass && ups_phases != 0u)
+    /* THE one predicate (2026-11-29). Every gate -- wire pop, producer loop,
+     * EQ-task feed, feed-owner mailbox -- reads THIS. Gate asymmetry was the
+     * measured silence: the wire side used a weaker predicate than the feed
+     * side, so the engine could own the frames whose feed it refused and the
+     * pop held boot zeros with every counter advancing.
+     * Deliberately NOT in the predicate:
+     *   s_enabled - the codec OSF grant is a codec-register concern and is
+     *               illegal at ratio 4/2; gating the feed on it starved the
+     *               ring (~2000 host frames/s instead of 192000).
+     *   s_tap     - the diagnostic tap observes the path, it must not gate it.
+     */
+    return (src_heap_ok != 0u && s_mode == CSD_SRC_MODE_SRC && s_out_hz != 0u
+            && !s_bypass && src_phases != 0u)
            ? 1u : 0u;
 #endif
 }
@@ -805,25 +852,37 @@ unsigned csd_ups_active(void)
 /* Cold-path publisher: recompute the armed-mic gate into the csd_dsp.xc
  * mailbox (UBM hot path reads ONLY that local volatile -- 11.11.7 proved a
  * cross-file call per wire frame blows the 384 kHz budget). Callers: every
- * gate-input mutator (set_want, set_enabled, tap_arm, ups_reconfigure).
+ * gate-input mutator (set_want, set_enabled, tap_arm, src_reconfigure).
  * REVERT with the feed. */
-static void csd_ups_push_feed_owner(void)
+static void csd_src_push_feed_owner(void)
 {
-    csd_feed_owner = csd_ups_mic_owner();
+    csd_feed_owner = csd_src_mic_owner();
 }
 
 /* Wrapper so EVERY reconfigure exit (early returns included) republishes. */
-static void ups_reconfigure(unsigned site)
+static void src_reconfigure(unsigned site)
 {
     /* REVERT(s15-diag): always-on attribution (cold path, ~4 RMWs). */
     s_rc_total++; s_rc_last = site; if (site < 4u) s_rc_site[site]++;
-    ups_reconfigure_inner();
-    csd_ups_push_feed_owner();
+    src_reconfigure_inner();
+    /* IDLE-ARM FIX (2026-11-29). src_reconfigure_inner() already clears all
+     * streaming state and re-inits the FD bank, so the audio core's arm-reset
+     * block has nothing left to do -- but it used to run on the first fed
+     * frame of an IDLE arm and re-seed the cursors AFTER the producer had
+     * pushed, leaving the pop reading a region that was never written: the
+     * whole first stream came out as zeros (engine running, armed=1, frames
+     * advancing). Consuming the arm generation here makes that reset a no-op
+     * for any arm whose configuration was completed on the control plane.
+     * The data-path reset that used to consume it here is gone: reconfigure
+     * already cleared the state, and re-seeding after the producer had pushed
+     * left an idle arm popping a region nobody wrote. */
+    csd_src_push_feed_owner();
 }
 
-unsigned csd_ups_bypass_witness(void)  { return s_bypass; }
-unsigned csd_ups_enabled_witness(void) { return s_enabled; }
-unsigned csd_ups_armed(void)      /* armed regardless of the codec grant */
+unsigned csd_src_bypass_witness(void)  { return s_bypass; }
+unsigned csd_src_enabled_witness(void) { return s_enabled; }
+/* armed == active: one predicate, no second definition to drift. */
+unsigned csd_src_armed(void)
 {
 #if CSD_REL
     /* RELEASE: pinned. The producer thread's `if (!armed) sleep 1 ms` gate
@@ -832,16 +891,12 @@ unsigned csd_ups_armed(void)      /* armed regardless of the codec grant */
      * be armed. */
     return 0u;
 #else
-    /* want is part of arming: the resampler client exists only where the
-     * operator's own enable (DIAG:UPSAMPLing:STATe / trim) put it. With want
-     * cleared, every armed read goes 0, so no guard or diagnostic can act on
-     * a resampler the operator just switched off. */
-    return (s_want && s_out_hz != 0u && !s_bypass) ? 1u : 0u;
+    return csd_src_active();      /* ONE predicate -- never a second definition */
 #endif
 }
 
 /* One host pair in, at host-pair cadence. The frame is left untouched --
- * the wire words come out of csd_ups_slot at LRCLK cadence, which is the
+ * the wire words come out of csd_src_slot at LRCLK cadence, which is the
  * only way to span the host-rate/wire-rate gap without writing ratio words
  * into a host-cadence buffer. Balance proof: one push of frame_advance*R
  * words per channel per block; the audiohub loop pops one word per channel
@@ -853,15 +908,15 @@ static volatile unsigned s_pc;
 static volatile unsigned s_in_pc;
 static volatile unsigned s_feedin_pub;   /* feed-IN echo publishes (11.11.29) */
 
-void csd_ups_feed(int l, int r)
+void csd_src_feed(int l, int r)
 {
     if (g_csd_probe_mask & 16u) {  /* REVERT(dp201): feed body stage witness, bit4-gated per dp202 lean-gate */
-        g_csd_eq_stage = 4u; g_csd_eq_stage_t = csd_ups_now(); }
+        g_csd_eq_stage = 4u; g_csd_eq_stage_t = csd_src_now(); }
     { unsigned spm = (unsigned)(uintptr_t)&l; s_witness_sp_feed = spm; } /* dp120 */
     if (s_probe_on && !s_rec_on) { s_abs_calls++; }
-    const unsigned R = ups_phases;
+    const unsigned R = src_phases;
 
-    if (!s_enabled || !s_want) return;           /* client off: nothing to do */
+    if (s_mode != CSD_SRC_MODE_SRC) return;   /* client off: nothing to do */
     if (s_bypass || s_out_hz == 0u || R == 0u) {
         s_refusals++;                          /* on but refused: count, no queue */
         return;
@@ -876,7 +931,7 @@ void csd_ups_feed(int l, int r)
     /* 11.11.36: publish MOVED to csd_dsp.xc audio() entry (mic-clock
      * synchronous). Task-side publish here sampled the engine input at
      * the task's bursty pace and corrupted the mic view. */
-    if (csd_ups_mic_owner()) { s_feedin_pub++; }
+    if (csd_src_mic_owner()) { s_feedin_pub++; }
     /* --------------------------------------------------------------------- */
 
     /* Absolute feed history (2026-11-12): record EVERY pair while the
@@ -902,7 +957,7 @@ void csd_ups_feed(int l, int r)
         s_abs_calls = 0u;
         s_rec_on = 1u;
         s_probe_pre = s_abs_calls;
-        s_probe_fidx = ups_fidx;
+        s_probe_fidx = src_fidx;
         s_feed_abs = 0u;
         s_probe_feedoff = 0u;
         s_snap_wanted = 1u;
@@ -911,7 +966,7 @@ void csd_ups_feed(int l, int r)
      * payload row. The dp93-era order incremented s_feed_abs and wrote
      * the payload row BEFORE the freeze spin, so a row counted into
      * s_probe_feedoff (read at accept) could still have been spinning
-     * when the snapshot copied the window: it never reached ups_in yet
+     * when the snapshot copied the window: it never reached src_in yet
      * the oracle was told to skip it as "already seeded" -- oracle
      * window carried stale seed content in those slots and every
      * post-trigger boundary compute diverged (iq1: 122 seeded replays
@@ -922,12 +977,12 @@ void csd_ups_feed(int l, int r)
     {   /* REVERT(dp201): timed PROBE-bit4 attribution of the claim loop
          * (runs on the tile[1] EQ task when armed; the freeze/backoff
          * spins are the suspects for the feed-claim cost). */
-        unsigned t_c = (g_csd_probe_mask & 16u) ? csd_ups_now() : 0u;
+        unsigned t_c = (g_csd_probe_mask & 16u) ? csd_src_now() : 0u;
         /* REVERT(dp201): task-side freeze witness — stage 2 = claim loop.
          * Unconditional (RMW on task core only); stage_t re-based on every
          * stage entry so a frozen (stage, growing stage_t) pins the wedge. */
         if (g_csd_probe_mask & 16u) {   /* bit4-gated per dp202 lean-gate */
-            g_csd_eq_stage = 2u; g_csd_eq_stage_t = csd_ups_now();
+            g_csd_eq_stage = 2u; g_csd_eq_stage_t = csd_src_now();
             g_csd_eq_claim_rounds++;
             g_csd_live_pop_in_commit = s_pop_in_commit;
             g_csd_live_snap_freeze = s_snap_freeze;
@@ -941,7 +996,7 @@ void csd_ups_feed(int l, int r)
             while (s_snap_freeze && spins++ < 20000000u) { }
             s_in_feed = 1u;                          /* claim */
             /* dp148 REVERT: pair-atomic claim. A pop PAIR commits across
-             * two csd_ups_slot calls (ch0 then ch1); claiming mid-pair
+             * two csd_src_slot calls (ch0 then ch1); claiming mid-pair
              * lets ch0 read the old ring, the boundary push replace it,
              * and ch1 (dp147 halt) read the new ring -- one wire pair
              * straddling the boundary (jc1: pop row 246). s_pop_in_commit
@@ -957,7 +1012,7 @@ void csd_ups_feed(int l, int r)
         }
         /* REVERT(dp201): close the claim-attribution window. */
         if (g_csd_probe_mask & 16u) { g_csd_eq_claim_exit++; }  /* REVERT(dp201) */
-        if (g_csd_probe_mask & 16u) { unsigned d = csd_ups_now() - t_c;
+        if (g_csd_probe_mask & 16u) { unsigned d = csd_src_now() - t_c;
             g_csd_p_claim += d; if (d > 64u) g_csd_p_claim_n++; }
     }
     if (s_rec_on && s_feed_abs < CSD_PROBE_FRING) {
@@ -976,33 +1031,31 @@ void csd_ups_feed(int l, int r)
         }
     }
     if (s_rec_on) { s_abs_feed++; }
-    if (s_arm_seen != s_arm_gen) {       /* first armed frame of a new arm */
-        s_arm_seen = s_arm_gen;
-        ups_fidx = 0u;
-        ups_pushn = 0u;                  /* session 14: region parity + lead
-                                          * restart with the rings */
-        ups_filled = 0u;                 /* REVERT(dp206) */
-        for (unsigned c = 0u; c < 2u; c++) { ups_rd[c] = 0u; ups_occ[c] = 0u; ups_popped[c] = 0u; }
-    }
-    ups_in[0][ups_fidx] = (int32_t)l;
-    ups_in[1][ups_fidx] = (int32_t)r;
+    /* REMOVED 2026-11-29: the "first armed frame of a new arm" re-seed. It ran
+     * on the data path after the producer had already pushed, so an arm
+     * completed on the control plane (idle arm) left the pop reading an
+     * unwritten region: the whole first stream came out as zeros while the
+     * engine ran (armed=1, frames advancing). Configuration is now resolved
+     * once in setup, where reconfigure clears these same fields. */
+    src_in[0][src_fidx] = (int32_t)l;
+    src_in[1][src_fidx] = (int32_t)r;
     s_probe_wchk = (s_probe_wchk ^ (unsigned)l) + 0x9E3779B9u + (unsigned)r;
-    if (++ups_fidx < CSD_UPS_FRAME_ADVANCE) { s_in_feed = 0u; return; }
-    ups_fidx = 0u;
+    if (++src_fidx < CSD_SRC_FRAME_ADVANCE) { s_in_feed = 0u; return; }
+    src_fidx = 0u;
 
     /* Block boundary: run the whole polyphase bank. This is the compute
      * burst -- amortised over frame_advance * R wire frames (1024 slots at
      * ratio 8), NOT per slot. The witness counters below exist so the bench
-     * can judge it against the LRCLK budget over DIAG:UPSAMPLing:INFO?. */
-    const unsigned t0 = csd_ups_now();
+     * can judge it against the LRCLK budget over DIAG:SRC:INFO?. */
+    const unsigned t0 = csd_src_now();
     /* REVERT(dp201): stage 5 = block FIR compute (the 11.12.6 wedge site),
      * bit4-gated per dp202 lean-gate. */
     if (g_csd_probe_mask & 16u) { g_csd_eq_stage = 5u; g_csd_eq_stage_t = t0; }
-    /* Same index rule as ups_reconfigure (see the long comment there):
+    /* Same index rule as src_reconfigure (see the long comment there):
      * R>>2 maps {2,4,8} -> {0,1,2}. It MUST match -- if feed indexed a
      * different bank than the one that was validated and loaded, the
      * compute would run on the wrong coefficient set. */
-    const csd_ups_bank_t *bank = &csd_ups_banks[R >> 2u];
+    const csd_src_bank_t *bank = &csd_src_banks[R >> 2u];
     /* EXPERIMENT 11.11.30: stuck-compute witness (REVERT with the tap).
      * The EQ task froze once armed+pushed; s_pc names the (phase,channel)
      * compute entered last and s_in_pc stays 1 while one is running.
@@ -1011,7 +1064,7 @@ void csd_ups_feed(int l, int r)
      * s_blocks). */
     s_feed_enter++;
     const unsigned shift = s_ratio_shift;
-    const unsigned fill  = CSD_UPS_FRAME_ADVANCE * ups_phases;
+    const unsigned fill  = CSD_SRC_FRAME_ADVANCE * src_phases;
     /* Session 16 root cause (fix96, 2026-11-14): the delivery ring is
      * drained LINEARLY by the pop (rd++ & MASK), so the push cursor must be
      * the matching FIFO position, not a two-region parity. With the
@@ -1021,7 +1074,7 @@ void csd_ups_feed(int l, int r)
      * only while the pop stays close behind); the measured pre-commit occ
      * sat at ~98 words -- a JIT stream. Any late commit (529 us worst
      * compute vs a 1.33 ms block period at ratio 4) drained the ring and
-     * the pop rode ring-empty, holding ups_last (the LAST-PUSHED word: a
+     * the pop rode ring-empty, holding src_last (the LAST-PUSHED word: a
      * future-block sample, a sine near-zero ~ as often as not) for 200-256
      * pops: the deterministic 256-zero-runs-every-512 host samples,
      * zerofrac 0.39-0.43, harm -15..-20 and ~10-16% reps at ratio 4, with
@@ -1032,7 +1085,7 @@ void csd_ups_feed(int l, int r)
      * pop lead gate keep the cursors legal (pop never overtakes, push never
      * writes within occ words of rd). At ratio 8, fill == RING/2 and this
      * is exactly the old parity map -- shipping behaviour unchanged there. */
-    const unsigned base  = (ups_pushn * fill) & ups_ring_mask;
+    const unsigned base  = (src_pushn * fill) & src_ring_mask;
     /* Double-buffer capacity guard (session 14): the new block lands in
      * the region the pop stream consumed TWO blocks ago; it may be
      * overwritten only once at least one block (fill words) has been
@@ -1075,24 +1128,24 @@ void csd_ups_feed(int l, int r)
          * the ring keeps a spare block beyond it, so R=8 (cap 3 blocks of 4)
          * and R=4 (cap == ring) stay byte-identical to the shipped gates and
          * R=2 goes 3 -> 4 blocks of 8. */
-        unsigned cap = (ups_lead_seed() + 1u) * fill;
-        if (ups_ring_w >= (ups_lead_seed() + 3u) * fill) cap += fill;
-        const unsigned capx = (cap < ups_ring_w) ? cap : ups_ring_w;
+        unsigned cap = (src_lead_seed() + 1u) * fill;
+        if (src_ring_w >= (src_lead_seed() + 3u) * fill) cap += fill;
+        const unsigned capx = (cap < src_ring_w) ? cap : src_ring_w;
         /* REVERT(dp206): exact occupancy, not the racy occ[] RMW. */
-        if (ups_occ_of(0u) + fill > capx || ups_occ_of(1u) + fill > capx) {
-            ups_pushov++;
+        if (src_occ_of(0u) + fill > capx || src_occ_of(1u) + fill > capx) {
+            src_pushov++;
             s_in_feed = 0u;
             return;
         }
     }
     for (unsigned c = 0u; c < 2u; c++) {
-        int32_t *q = ups_qp[c];
+        int32_t *q = src_qp[c];
         for (unsigned p = 0u; p < R; p++) {
             s_pc = (p << 1) | c;
             s_in_pc = 1u;
             if (c == 0u && p == 0u && s_probe_headc == 999999u) {
-                s_probe_headc = (unsigned)ups_data[0][0].head_index;
-                s_probe_datac = (unsigned)((int32_t *)ups_data[0][0].data_blocks[0].data)[0];
+                s_probe_headc = (unsigned)src_data[0][0].head_index;
+                s_probe_datac = (unsigned)((int32_t *)src_data[0][0].data_blocks[0].data)[0];
             }
             /* dp144 REVERT: post-accept boundary-entry latch (see the
              * s_probe_bnd_* definitions). Gated on s_probe_feedoff so it
@@ -1105,23 +1158,23 @@ void csd_ups_feed(int l, int r)
                 unsigned h0 = 2166136261u, h1 = 2166136261u;
                 s_probe_bnd_feed[bk] = s_feed_abs;
                 s_probe_bnd_pop[bk] = s_pop_clock;
-                for (unsigned i = 0u; i < (unsigned)CSD_UPS_FRAME_ADVANCE; i++) {
-                    h0 = (h0 ^ (unsigned)ups_in[0][i]) * 16777619u;
-                    h1 = (h1 ^ (unsigned)ups_in[1][i]) * 16777619u;
+                for (unsigned i = 0u; i < (unsigned)CSD_SRC_FRAME_ADVANCE; i++) {
+                    h0 = (h0 ^ (unsigned)src_in[0][i]) * 16777619u;
+                    h1 = (h1 ^ (unsigned)src_in[1][i]) * 16777619u;
                 }
                 s_probe_bnd_wc0[bk] = h0;
                 s_probe_bnd_wc1[bk] = h1;
-                s_probe_bnd_head[bk] = (unsigned)ups_data[0][0].head_index;
+                s_probe_bnd_head[bk] = (unsigned)src_data[0][0].head_index;
                 s_probe_bnd_fa[bk] = bank->phases[0].frame_overlap;
             }
-            fd_block_fir_add_data(ups_in[c], &ups_data[p][c]);
-            fd_block_fir_compute(ups_scratch, &ups_data[p][c], &ups_filter[p]);
+            fd_block_fir_add_data(src_in[c], &src_data[p][c]);
+            fd_block_fir_compute(src_scratch, &src_data[p][c], &src_filter[p]);
             s_in_pc = 0u;
             /* dp144 REVERT: compute-output latch, same boundary gate. */
             if (c == 0u && p == 0u && s_probe_feedoff
                 && s_probe_bnd_done < 2u) {
                 const unsigned bk = s_probe_bnd_done;
-                const int32_t *sv = &ups_scratch[s_probe_bnd_fa[bk]];
+                const int32_t *sv = &src_scratch[s_probe_bnd_fa[bk]];
                 s_probe_bnd_s0[bk] = (unsigned)sv[0];
                 s_probe_bnd_s1[bk] = (unsigned)sv[1];
                 s_probe_bnd_s2[bk] = (unsigned)sv[2];
@@ -1133,21 +1186,21 @@ void csd_ups_feed(int l, int r)
                         unsigned cc = 2166136261u;
                         const unsigned bi = s_probe_bnd_fa[bk] + blk * 32u;
                         for (unsigned i = 0u; i < 32u; i++)
-                            cc = (cc ^ (unsigned)ups_scratch[bi + i]) * 16777619u;
+                            cc = (cc ^ (unsigned)src_scratch[bi + i]) * 16777619u;
                         s_probe_bnd_scrc[bk][blk] = cc;
                     }
                     {   unsigned cc = 2166136261u;
                         const int32_t *bd0 = (const int32_t *)
-                            ups_data[0][0].data_blocks[0].data;
+                            src_data[0][0].data_blocks[0].data;
                         for (unsigned i = 0u; i < 256u; i++)
                             cc = (cc ^ (unsigned)bd0[i]) * 16777619u;
                         s_probe_bnd_bcrc[bk] = cc;
                     }
                     if (bk == 0u) {
-                        s_probe_bnd_pblob = (unsigned)(uintptr_t)ups_blob[0][0];
+                        s_probe_bnd_pblob = (unsigned)(uintptr_t)src_blob[0][0];
                         s_probe_bnd_pdata = (unsigned)(uintptr_t)
-                            ups_data[0][0].data_blocks[0].data;
-                        s_probe_bnd_pscratch = (unsigned)(uintptr_t)ups_scratch;
+                            src_data[0][0].data_blocks[0].data;
+                        s_probe_bnd_pscratch = (unsigned)(uintptr_t)src_scratch;
                     }
                 }
                 s_probe_bnd_done = bk + 1u;
@@ -1156,16 +1209,25 @@ void csd_ups_feed(int l, int r)
              * frame_advance) of the compute output -- the same window
              * csd_dsp_fd.c uses; de-interleaved to wire order: input step j,
              * phase p -> wire word (j << shift) + p. */
-            const int32_t *v = &ups_scratch[bank->phases[p].frame_overlap];
-            for (unsigned j = 0u; j < CSD_UPS_FRAME_ADVANCE; j++) {
-                q[(base + ((j << shift) + p)) & ups_ring_mask] = v[j];
+            const int32_t *v = &src_scratch[bank->phases[p].frame_overlap];
+            for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
+                q[(base + ((j << shift) + p)) & src_ring_mask] = v[j];
+                /* BENCH RECORDER: take the emitted word from the compute window
+                 * itself -- a ring read-back can show a rotated block view and
+                 * scramble the phase interleave. */
+                {
+                    const unsigned r = (s_xt_out_blk + ((j << shift) + p))
+                                     & (CSD_XT_ROWS - 1u);
+                    if (c == 0u) s_xt_out[r][0] = v[j];
+                    else         s_xt_out[r][1] = v[j];
+                }
                 if (c == 0u && p == 0u && s_probe_qw_n < 64u) {
                     s_probe_qwpop[s_probe_qw_n] = s_pop_clock; s_probe_qw_n++;
                 }
             }
         }
         if (c == 0u) {
-            s_feed_qaddr = (unsigned)(uintptr_t)ups_qp[0];
+            s_feed_qaddr = (unsigned)(uintptr_t)src_qp[0];
             s_feed_tile  = (unsigned)get_local_tile_id();
         }
         if (c == 0u) s_probe_c0pop = s_pop_clock;  /* stagger witness */
@@ -1187,23 +1249,41 @@ void csd_ups_feed(int l, int r)
          * the pop stream is behind the parity region map). */
         if (g_csd_probe_mask & 64u) {
             s16_pbase = base;
-            s16_pocc[c] = ups_occ_of(c) + fill;
-            if (ups_qp[c][base & ups_ring_mask] != 0) s16_ovlv++;
+            s16_pocc[c] = src_occ_of(c) + fill;
+            if (src_qp[c][base & src_ring_mask] != 0) s16_ovlv++;
         }
         /* REVERT(dp206): mirror for the snap/witness readers only -- the
-         * commit's SINGLE-WRITER truth is ups_filled (below, once per block
+         * commit's SINGLE-WRITER truth is src_filled (below, once per block
          * outside this loop). */
-        ups_occ[c] = ups_occ_of(c) + fill;
-        /* s16: ups_last now maintained by the pop side (honest last-POPPED
+        src_occ[c] = src_occ_of(c) + fill;
+        /* s16: src_last now maintained by the pop side (honest last-POPPED
          * word); the old commit-time assignment published a future-block
          * word as the starvation repeat — see the pop-site comment. */
-        if (s_occ_high[c] < ups_occ[c])
-            s_occ_high[c] = ups_occ[c];
+        if (s_occ_high[c] < src_occ[c])
+            s_occ_high[c] = src_occ[c];
     }
     /* REVERT(dp206): THE commit edge -- one store, single writer. */
-    ups_filled += fill;
-    ups_pushn++;
-    const unsigned dt = csd_ups_now() - t0;
+    src_filled += fill;
+    src_pushn++;
+    g_csd_fq0_addr = (unsigned)(uintptr_t)src_qp[0];
+    g_csd_fq1_addr = (unsigned)(uintptr_t)src_qp[1];
+    g_csd_fmask = src_ring_mask;
+    if (src_pushn >= src_lead_seed()) { g_csd_ffilled = src_filled; }
+    /* BENCH RECORDER: capture the first two blocks' input and emitted words.
+     * Input rows are the host samples the engine actually consumed; output rows
+     * are the wire words it produced, de-interleaved into wire order
+     * (j << shift) + p. One run then answers "did the engine get the stream"
+     * and "did the engine's compute equal conv(input, h_p)" without the USB
+     * capture path. */
+    for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
+        const unsigned r = (s_xt_in_tot++) & (CSD_XT_ROWS - 1u);
+        s_xt_in[r][0] = src_in[0][j];
+        s_xt_in[r][1] = src_in[1][j];
+    }
+    s_xt_out_blk = (s_xt_out_blk + fill) & (CSD_XT_ROWS - 1u);
+    s_xt_out_tot += fill;
+    if (s_xt_out_tot > 0x7fffffffu) { s_xt_out_tot = CSD_XT_ROWS; s_xt_out_blk = 0u; }
+    const unsigned dt = csd_src_now() - t0;
     if (g_csd_probe_mask & 16u) { g_csd_eq_stage = 4u; } /* REVERT(dp201):
      * compute done, back in feed body; bit4-gated per dp202 lean-gate */
     if (dt > s_block_ticks_max) s_block_ticks_max = dt;
@@ -1217,9 +1297,9 @@ void csd_ups_feed(int l, int r)
 }
 
 /* ---- wire-word capture tap state (bench instrumentation) ---------------
- * Writers: audiohub core only, inside csd_ups_slot. Readers: same core
+ * Writers: audiohub core only, inside csd_src_slot. Readers: same core
  * (csd_dsp.xc UBM mirror) and the diagnostic thread (witnesses only).
- * s_tap is published by csd_ups_tap_arm from the SCPI thread -- volatile
+ * s_tap is published by csd_src_tap_arm from the SCPI thread -- volatile
  * single-word publication, same pattern as s_want. REVERT with the tap. */
 static volatile unsigned s_tap = 0u;            /* DEBUG:LOOPback gate      */
 static unsigned          s_tap_slot = 0xFFFFFFFFu; /* AUTO -> R-1           */
@@ -1235,10 +1315,10 @@ static volatile unsigned s_tap_fires, s_tap_last_phase;
  * per read. REVERT with the tap. */
 static volatile unsigned s_tap_seq;
 
-void     csd_ups_tap_arm(unsigned enable)  { s_tap = enable ? 1u : 0u; csd_ups_push_feed_owner(); }
-unsigned csd_ups_tap_armed(void)           { return s_tap; }
-void     csd_ups_tap_set_slot(unsigned p)  { s_tap_slot = p; }
-int      csd_ups_tap_word(unsigned ch)     { return (int)s_tap_lat[ch & 1u]; }
+void     csd_src_tap_arm(unsigned enable)  { s_tap = enable ? 1u : 0u; csd_src_push_feed_owner(); }
+unsigned csd_src_tap_armed(void)           { return s_tap; }
+void     csd_src_tap_set_slot(unsigned p)  { s_tap_slot = p; }
+int      csd_src_tap_word(unsigned ch)     { return (int)s_tap_lat[ch & 1u]; }
 
 /* 2026-11-12: seq-stable pair read for the ECHO-0 mirror. The pop mirror
  * saw [x,0] forever (R word always zero) although the tap commits both
@@ -1247,7 +1327,7 @@ int      csd_ups_tap_word(unsigned ch)     { return (int)s_tap_lat[ch & 1u]; }
  * odd/even race around a commit yields stale==fresh check failure and
  * the caller publishes a zero pair (dead frame, scorer-safe).
  * REVERT with the mirror knobs. */
-int csd_ups_tap_pair(int out[2], unsigned *seq)
+int csd_src_tap_pair(int out[2], unsigned *seq)
 {
     unsigned s0 = s_tap_seq;
     if (s0 & 1u) return 0;
@@ -1257,8 +1337,8 @@ int csd_ups_tap_pair(int out[2], unsigned *seq)
     *seq = s0;
     return 1;
 }
-unsigned csd_ups_diag_tap_fires(void)      { return s_tap_fires; }
-unsigned csd_ups_diag_tap_phase(void)      { return s_tap_last_phase; }
+unsigned csd_src_diag_tap_fires(void)      { return s_tap_fires; }
+unsigned csd_src_diag_tap_phase(void)      { return s_tap_last_phase; }
 
 /* Armed mic feed (2026-11-11, F-B): while the resampler owns the wire, the
  * USB mic payload is owned by mixer1's GiveSamplesToHost (proven 2026-11-11
@@ -1267,29 +1347,34 @@ unsigned csd_ups_diag_tap_phase(void)      { return s_tap_last_phase; }
  * asks three SCALAR questions per frame -- a pointer parameter across the
  * XC/C boundary does not link in this tree (measured: "Type of symbol
  * ... has mismatch with previous definition" at link), so no out-param:
- *   csd_ups_mic_owner()      -- 1 iff the tap owns the mic slots this frame
- *   csd_ups_diag_tap_seq()   -- seqlock sampler (pair snapshot validator)
- *   csd_ups_tap_word(ch)     -- the committed wire word for that channel
+ *   csd_src_mic_owner()      -- 1 iff the tap owns the mic slots this frame
+ *   csd_src_diag_tap_seq()   -- seqlock sampler (pair snapshot validator)
+ *   csd_src_tap_word(ch)     -- the committed wire word for that channel
  * The mixer takes ONE pair snapshot per frame (both words + seq check,
  * retry once) and picks L/R from that snapshot per channel, so the pair it
  * publishes cannot straddle two fires. Owner gate is one load + one call:
  * hot-path rule (no mul/div/mod) holds at wire cadence. REVERT with the tap. */
-unsigned csd_ups_mic_owner(void)
+unsigned csd_src_mic_owner(void)
 {
-    /* csd_ups_active() is EXACTLY the condition under which csd_ups_slot
+    /* csd_src_active() is EXACTLY the condition under which csd_src_slot
      * pops and the tap commits a pair -- so the gate cannot open while
      * s_tap_lat still holds its static 0 (the run5 ratio-1 zero-clamp:
-     * tap-arm follows enable at csd_ups_set_enabled, so 'enabled' is true
+     * tap-arm follows enable at csd_src_set_enabled, so 'enabled' is true
      * on bypassed ratio-1 legs and the old gate opened on nothing).
      * REVERT with the tap. */
-    return (s_tap && csd_ups_active()) ? 1u : 0u;
+    /* ONE predicate: the feed owner is the same bit the wire side reads.
+     * s_tap is deliberately absent -- the diagnostic tap observes the path and
+     * used to gate the FEED, which starved the ring in SRC mode (measured
+     * ~300-2000 host frames/s instead of the host rate) with the wire still
+     * owned: silence with every counter advancing. */
+    return csd_src_active();
 }
 
-unsigned csd_ups_diag_tap_seq(void) { return s_tap_seq; }
+unsigned csd_src_diag_tap_seq(void) { return s_tap_seq; }
 
-unsigned csd_ups_diag_tap_slot_eff(void)
+unsigned csd_src_diag_tap_slot_eff(void)
 {
-    return (s_tap_slot >= ups_phases) ? (ups_phases - 1u) : s_tap_slot;
+    return (s_tap_slot >= src_phases) ? (src_phases - 1u) : s_tap_slot;
 }
 
 /* One wire slot out, at LRCLK cadence (called from the audiohub loop, one
@@ -1298,19 +1383,54 @@ unsigned csd_ups_diag_tap_slot_eff(void)
  * because LRCLK is generated in software by the loop this function sits in.
  * Empty ring means the host stalled: hold the last pushed word rather than
  * emit stale ring memory -- an honest repeat, never a lie. */
-int csd_ups_slot(unsigned ch, int w)
+int csd_src_slot(unsigned ch, int w)
 {
-    if (!csd_ups_active()) return w;   /* not active: word untouched */
+    if (!csd_src_active()) return w;   /* not active: word untouched */
     if (ch >= 2u)          return w;   /* not our channel */
-    return csd_ups_pop_active(ch, w);
+    return csd_src_pop_active(ch, w);
+}
+
+/* Fast synchronous pair pop for the 384 kHz I2S wire loop (2026-11-30):
+ * avoids the ~156 t/frame diagnostic/capture overhead of csd_src_pop_active()
+ * and the async timer drift of csd_ps_thread. One call per frame, ~15 t. */
+void csd_src_fast_pop_pair(unsigned out[2])
+{
+    if (!csd_src_active()) return;
+    if (src_pushn < 2u) {
+        out[0] = (unsigned)s_ups_last[0];
+        out[1] = (unsigned)s_ups_last[1];
+        return;
+    }
+    const unsigned mask   = src_ring_mask;
+    const unsigned filled = src_filled;
+    if ((unsigned)(filled - src_popped[0]) != 0u) {
+        unsigned rd = src_rd[0];
+        int32_t v = src_qp[0][rd];
+        src_rd[0] = (rd + 1u) & mask;
+        src_popped[0]++;
+        s_ups_last[0] = v;
+        out[0] = (unsigned)v;
+    } else {
+        out[0] = (unsigned)s_ups_last[0];
+    }
+    if ((unsigned)(filled - src_popped[1]) != 0u) {
+        unsigned rd = src_rd[1];
+        int32_t v = src_qp[1][rd];
+        src_rd[1] = (rd + 1u) & mask;
+        src_popped[1]++;
+        s_ups_last[1] = v;
+        out[1] = (unsigned)v;
+    } else {
+        out[1] = (unsigned)s_ups_last[1];
+    }
 }
 /* REVERT(dp198): checked body split so the producer (which holds its own
  * armed gate every pass and refreshes g_csd_ps_active /16) can skip the
- * cross-TU csd_ups_active() call on both pops (~15 t/pass). If active is
+ * cross-TU csd_src_active() call on both pops (~15 t/pass). If active is
  * transiently off, this body pops an unprepared ring: occ==0 gives the
  * honest last-repeat pair, which the wire ignores (it reads the mailbox
  * only while g_csd_ps_active). */
-int csd_ups_pop_active(unsigned ch, int w)
+int csd_src_pop_active(unsigned ch, int w)
 {
     /* Session 14: seed pop-side LEAD at arm/reconfigure.
      * The wire pops from the instant the client arms, but the engine
@@ -1335,7 +1455,7 @@ int csd_ups_pop_active(unsigned ch, int w)
      * the read cursor. At ratio 8, fill == RING/2 and three blocks do
      * not fit (the capacity guard would wedge commit 2 with pops held),
      * so the seed stays 2 -- the maximum legal there, behaviour as
-     * shipped. csd_ups_pop_active has no other pre-commit caller. */
+     * shipped. csd_src_pop_active has no other pre-commit caller. */
     {   /* Session 16 close-out (fixT control experiment): seed 3 only where
          * one block is >= RING/4 -- the zero-margin (JIT) regime that needs
          * the extra absorption block (ratio 4). At ratio 2 the third seed
@@ -1343,7 +1463,7 @@ int csd_ups_pop_active(unsigned ch, int w)
          * the fixT legs on the seed-3 image crawled (blocks ~13% of rate,
          * producer capacity-guard spins push_over > 0, peak 955-957), the
          * seed-2 control did not. Seed 2 at ratio 2 and 8. The feed-side
-         * commit cap shares ups_lead_seed() -- see the capacity guard. */
+         * commit cap shares src_lead_seed() -- see the capacity guard. */
         /* Session 16 close-out: pushn/seed are control-plane values (task
          * writes them per commit, ~1.5k/s); sample every 8th pass. A re-arm
          * can leave the gate open for <= 8 passes (~2 us) -- bounded and
@@ -1358,7 +1478,7 @@ int csd_ups_pop_active(unsigned ch, int w)
          * when a capture starts) -- sample them with pushn/seed on the same
          * /8 tick; <=8 pops (~5 us) of staleness, same bound the lead gate
          * already accepts for pushn. */
-        if (++pn_div >= 8u) { pn_div = 0u; pn_c = ups_pushn; sd_c = ups_lead_seed();
+        if (++pn_div >= 8u) { pn_div = 0u; pn_c = src_pushn; sd_c = src_lead_seed();
                               ht_c = s_pop_halt; rc_c = s_rec_on; }
         if (pn_c < sd_c) {
             /* REVERT(s16-diag): lead-gate hold counter — words emitted through
@@ -1375,9 +1495,9 @@ int csd_ups_pop_active(unsigned ch, int w)
     /* dp118: the task core owns the capture; wait out its halt window.
      * LRCLK is software-generated in this loop, so the delay is benign. */
     {   /* REVERT(dp201): timed PROBE-bit4 attribution (see witness decls). */
-        unsigned t_h = (s_pass_pm & 16u) ? csd_ups_now() : 0u;
+        unsigned t_h = (s_pass_pm & 16u) ? csd_src_now() : 0u;
         unsigned hw = 0u; while (ht_c && hw++ < 20000000u) { }
-        if (s_pass_pm & 16u) { unsigned d = csd_ups_now() - t_h;
+        if (s_pass_pm & 16u) { unsigned d = csd_src_now() - t_h;
             g_csd_p_halt += d; if (d > 64u) g_csd_p_halt_n++; } }
     /* dp147 REVERT: ATOMIC FEED -- pops commit only while no feed claim
      * is held, so the delivery ring is never consumed mid-boundary (no
@@ -1388,9 +1508,9 @@ int csd_ups_pop_active(unsigned ch, int w)
      * s_rec_on so shipping behaviour (probe off) is untouched. */
     if (rc_c) {
         /* REVERT(dp201): timed PROBE-bit4 attribution. */
-        unsigned t_f = (s_pass_pm & 16u) ? csd_ups_now() : 0u;
+        unsigned t_f = (s_pass_pm & 16u) ? csd_src_now() : 0u;
         unsigned fw = 0u; while (s_in_feed && fw++ < 20000000u) { }
-        if (s_pass_pm & 16u) { unsigned d = csd_ups_now() - t_f;
+        if (s_pass_pm & 16u) { unsigned d = csd_src_now() - t_f;
             g_csd_p_ifed += d; if (d > 64u) g_csd_p_ifed_n++; } }
     /* REVERT(dp198): dp120 s_witness_sp_slot store removed from every pop
      * (~3 t); the DP-view bug class it hunted closed at dp131. */
@@ -1402,20 +1522,20 @@ int csd_ups_pop_active(unsigned ch, int w)
      * block push, so the phase is globally consistent. During starvation
      * rd legitimately stalls (honest repeat) -- the witnesses tell. */
     s_pop_in_commit = 1u;              /* dp118: capture mutual exclusion */
-    const unsigned phase = ups_rd[ch] & (ups_phases - 1u);
+    const unsigned phase = src_rd[ch] & (src_phases - 1u);
     /* REVERT(dp206): emptiness from the monotone pair (exact across cores). */
-    if (ups_occ_of(ch) == 0u) {
+    if (src_occ_of(ch) == 0u) {
         s_repeats[ch]++;               /* starvation, visible on the host */
         v = s_ups_last[ch];
     } else {
-        idx_pop = ups_rd[ch];
-        v = ups_qp[ch][idx_pop];
-        ups_rd[ch] = (ups_rd[ch] + 1u) & ups_ring_mask;
-        ups_popped[ch]++;              /* REVERT(dp206): single writer */
+        idx_pop = src_rd[ch];
+        v = src_qp[ch][idx_pop];
+        src_rd[ch] = (src_rd[ch] + 1u) & src_ring_mask;
+        src_popped[ch]++;              /* REVERT(dp206): single writer */
         /* REVERT(dp208-leangate): the occ[] mirror store is GONE. After
          * dp206 nothing reads occ[] except the commit, which overwrites it
-         * with ups_occ_of(c)+fill on the next line; snap/diag readers use
-         * ups_occ_of(). One cross-tile store per pop (2/pass) off the
+         * with src_occ_of(c)+fill on the next line; snap/diag readers use
+         * src_occ_of(). One cross-tile store per pop (2/pass) off the
          * 260 t pass for a value no decision and no witness consumes. */
         s_pops[ch]++;
         /* Session 16: hold-last is the last POPPED live word, not the last
@@ -1431,7 +1551,7 @@ int csd_ups_pop_active(unsigned ch, int w)
      * (the host cannot tell them apart; reps counters attribute). */
     if (s_pass_pm & 64u) {
         if (v == 0) { s16_popz[ch]++; s16_blkcnt[ch]++; }
-        if (++s16_blkph[ch] >= CSD_UPS_FRAME_ADVANCE * ups_phases) {
+        if (++s16_blkph[ch] >= CSD_SRC_FRAME_ADVANCE * src_phases) {
             s16_blkph[ch] = 0u;
             s16_blkz[ch][3] = s16_blkz[ch][2]; s16_blkz[ch][2] = s16_blkz[ch][1];
             s16_blkz[ch][1] = s16_blkz[ch][0]; s16_blkz[ch][0] = s16_blkcnt[ch];
@@ -1445,7 +1565,7 @@ int csd_ups_pop_active(unsigned ch, int w)
      * R-channel pop closing the pair, at ring phase == slot (AUTO = R-1,
      * the mic-decimator rule). The honest-repeat word latches too -- the
      * tap mirrors the wire, warts and all. Off unless armed via
-     * csd_ups_tap_arm: cost disarmed is one load + branch per pop.
+     * csd_src_tap_arm: cost disarmed is one load + branch per pop.
      * REVERT: delete this block and the tap API. */
     /* 2026-11-12: pop-pair publication moved OUT of the s_tap gate.
      * Why: the ECHO=0 mic mirror (csd_dsp.xc) reads csd_pop_w0/1 + seqlock,
@@ -1460,7 +1580,7 @@ int csd_ups_pop_active(unsigned ch, int w)
     if (ch == 1u) {
         /* REVERT(bp31): publish the pair destined for THIS host frame into
          * the mic-frame-aligned FIFO. Ring phase 0 is the R-channel pop that
-         * closes a host frame (ups_rd resets in whole blocks of R per push),
+         * closes a host frame (src_rd resets in whole blocks of R per push),
          * so exactly one pair per host frame lands here, selected by the pop
          * counter alone. Two word stores + one count store per host frame:
          * off the per-pop budget by construction. The mirror reads by index,
@@ -1488,9 +1608,9 @@ int csd_ups_pop_active(unsigned ch, int w)
          * REVERT with the rings. */
         if (s_pop_clock_reset) { s_pop_clock = 0u; s_pop_clock_reset = 0u; }
         kabs = s_pop_clock;
-        /* dp114: csd_ups_slot is also invoked on PASS-THROUGH calls from
+        /* dp114: csd_src_slot is also invoked on PASS-THROUGH calls from
          * ANOTHER core (idx_pop == 0xFFFFFFFF). That core's DP window
-         * holds ZERO copies of ups_q/ups_blob (dp113: direct ring read
+         * holds ZERO copies of src_q/src_blob (dp113: direct ring read
          * = 0 on the snapshot core while the pop path on the engine core
          * reads real words — same function, different caller). The
          * pass-through caller was consuming s_snap_wanted, so every
@@ -1541,7 +1661,7 @@ int csd_ups_pop_active(unsigned ch, int w)
         }
     }
     if (s_tap) {
-        if (ch == 1u && phase == (s_tap_slot & (ups_phases - 1u))) {
+        if (ch == 1u && phase == (s_tap_slot & (src_phases - 1u))) {
             s_tap_seq++;                 /* seqlock: pair mid-commit visible */
             s_tap_lat[0] = s_tap_pend[0];
             s_tap_lat[1] = s_tap_pend[1];
@@ -1565,7 +1685,7 @@ int csd_ups_pop_active(unsigned ch, int w)
          * commit. Equal: the pop really delivered the ring. Different:
          * SOMETHING rewrote that entry in the same commit window — and
          * for ch1 we also ship the post-commit ring word to the host. */
-        const int32_t rw = ups_qp[ch][idx_pop];
+        const int32_t rw = src_qp[ch][idx_pop];
         if ((int)rw != v) { if (ch == 0u) s_probe_mis0++; else s_probe_mis1++; }
         if (ch == 0u) {
             /* dp149 REVERT: ch0 rows by core A's OWN consumption counter,
@@ -1584,11 +1704,11 @@ int csd_ups_pop_active(unsigned ch, int w)
             s_probe_qpop1_buf[1][s_probe_pop_n - 1u] = (unsigned)rw;
         }
         /* dp120 REVERT: capture here — this block's single-index read of
-         * ups_q demonstrably sees real words (qpop1). Run the full state
+         * src_q demonstrably sees real words (qpop1). Run the full state
          * copy from this exact codegen context, on a pop that delivered a
          * nonzero word (proves this core's view is the live one). Feed is
          * frozen for the duration (dp93 handshake restored). */
-        /* dp131 REVERT: pin the capture to the ch0 pop core. csd_ups_slot
+        /* dp131 REVERT: pin the capture to the ch0 pop core. csd_src_slot
          * runs on TWO cores (one per channel); with claimed set on both,
          * the two retake loops trample each other's arena writes and the
          * freeze handshake (id1: entry=5873, zero accepts, progress dies
@@ -1596,7 +1716,7 @@ int csd_ups_pop_active(unsigned ch, int w)
         if (s_snap_claimed && ch == 0u && (int)rw != 0) {
             /* REVERT(dp201): timed PROBE-bit4 attribution (whole in-pop
              * capture, entry through freeze release). */
-            unsigned t_s = (g_csd_probe_mask & 16u) ? csd_ups_now() : 0u;
+            unsigned t_s = (g_csd_probe_mask & 16u) ? csd_src_now() : 0u;
             unsigned spm2 = (unsigned)(uintptr_t)&rw;
             s_witness_sp_snap = spm2;
             s_snap_freeze = 1u;
@@ -1627,7 +1747,7 @@ int csd_ups_pop_active(unsigned ch, int w)
                 s_wit_g[2] = rd1; s_wit_g[3] = oc1;      /* gate really saw */
                 if (s_probe_reconfigs == rc0 && s_arm_gen == ag0
                     && rd0 <= oc0 && rd1 <= oc1
-                    && oc0 <= CSD_UPS_RING_WORDS && oc1 <= CSD_UPS_RING_WORDS
+                    && oc0 <= CSD_SRC_RING_WORDS && oc1 <= CSD_SRC_RING_WORDS
                     /* dp134: push fills both channels together; a torn
                      * mid-push view is grossly asymmetric (1024 vs 0). */
                     && ((oc0 > oc1) ? (oc0 - oc1) : (oc1 - oc0)) <= 2u
@@ -1641,7 +1761,7 @@ int csd_ups_pop_active(unsigned ch, int w)
                      * exported fidx=0 while the live witness read 21 — the
                      * oracle seeded the wrong block phase and every
                      * computed boundary diverged. */
-                    && csd_probe_snap_word(1u) == ups_fidx) { ok = 1u; break; }
+                    && csd_probe_snap_word(1u) == src_fidx) { ok = 1u; break; }
                 csd_probe_snap_calls += 1000u;
             } while (++tries < 8u);
             s_snap_groups += 1u;
@@ -1686,7 +1806,7 @@ int csd_ups_pop_active(unsigned ch, int w)
                             b[t + 3u] = rd1;  b[t + 4u] = oc1;
                             b[t + 5u] = s_probe_snap_body_nz;
                             b[t + 6u] = s_probe_ring_direct_nz;
-                            b[t + 7u] = ups_fidx;  /* dp140: live fidx */
+                            b[t + 7u] = src_fidx;  /* dp140: live fidx */
                         }
                     }
                 }
@@ -1710,12 +1830,12 @@ int csd_ups_pop_active(unsigned ch, int w)
                 s_diag_pops_accept[1] = s_pops[1];
                 s_diag_popn_accept = s_probe_pop_n;
                 s_probe_pev_tot = 0u;
-                s_probe_fidx = ups_fidx;
+                s_probe_fidx = src_fidx;
                 s_pop_clock_reset = 1u;
             }
             s_snap_freeze = 0u;              /* dp145: single release point */
             /* REVERT(dp201): close the capture-attribution window. */
-            if (g_csd_probe_mask & 16u) { g_csd_p_snap += csd_ups_now() - t_s;
+            if (g_csd_probe_mask & 16u) { g_csd_p_snap += csd_src_now() - t_s;
                                           g_csd_p_snap_n++; }
         }
     }
@@ -1737,43 +1857,50 @@ int csd_ups_pop_active(unsigned ch, int w)
 
 /* ---- diagnostics (read-only views for the SCPI/MIDI surface) ----------- */
 
-unsigned csd_ups_diag_feed_enter(void) { return s_feed_enter; }
-unsigned csd_ups_diag_feed_pc(void)    { return s_pc; }
-unsigned csd_ups_diag_feed_in_pc(void) { return s_in_pc; }
+unsigned csd_src_diag_feed_enter(void) { return s_feed_enter; }
+unsigned csd_src_diag_feed_pc(void)    { return s_pc; }
+unsigned csd_src_diag_feed_in_pc(void) { return s_in_pc; }
 
-unsigned csd_ups_diag_frames(void)  { return s_frames; }
-unsigned csd_ups_diag_in_hz(void)   { return s_in_hz; }
-unsigned csd_ups_diag_out_hz(void)  { return s_out_hz; }
-unsigned csd_ups_diag_refusals(void){ return s_refusals; }
-unsigned csd_ups_diag_rate_rejects(void) { return s_rate_rejects; }
-unsigned csd_ups_diag_pops(unsigned ch)     { return (ch < 2u) ? s_pops[ch] : 0u; }
-unsigned csd_ups_diag_repeats(unsigned ch)  { return (ch < 2u) ? s_repeats[ch] : 0u; }
-unsigned csd_ups_diag_occ_high(unsigned ch) { return (ch < 2u) ? s_occ_high[ch] : 0u; }
+unsigned csd_src_diag_frames(void)  { return s_frames; }
+unsigned csd_src_diag_in_hz(void)   { return s_in_hz; }
+unsigned csd_src_diag_out_hz(void)  { return s_out_hz; }
+unsigned csd_src_diag_refusals(void){ return s_refusals; }
+unsigned csd_src_diag_rate_rejects(void) { return s_rate_rejects; }
+unsigned csd_src_diag_pops(unsigned ch)     { return (ch < 2u) ? s_pops[ch] : 0u; }
+unsigned csd_src_diag_repeats(unsigned ch)  { return (ch < 2u) ? s_repeats[ch] : 0u; }
+unsigned csd_src_diag_occ_high(unsigned ch) { return (ch < 2u) ? s_occ_high[ch] : 0u; }
 /* Block-engine witnesses: computes run, worst burst (10 ns ticks -- compare
  * against ratio * (600 MHz / wire rate) * frame_advance for the per-block
  * budget), engine rate hand-overs, and the last rate requested. */
-unsigned csd_ups_diag_blocks(void)          { return s_blocks; }
+unsigned csd_src_diag_blocks(void)          { return s_blocks; }
 unsigned csd_probe_mis0(void)  { return s_probe_mis0; }
 unsigned csd_probe_mis1(void)  { return s_probe_mis1; }
 unsigned csd_probe_blkdiff(void) { return s_blocks - s_probe_preblocks; }
 unsigned csd_probe_qpop1(unsigned i)
 { return (s_probe_qpop1 && i < CSD_PROBE_RING) ? s_probe_qpop1[i] : 0u; }
-unsigned csd_ups_diag_block_ticks_max(void) { return s_block_ticks_max; }
+unsigned csd_src_diag_block_ticks_max(void) { return s_block_ticks_max; }
+
+/* SCPI v2 SRC:LATency? -- taps per phase of the live kernel. Read-only view;
+ * the SRC kernel is compile-time per ratio, so there is nothing to write. */
+unsigned csd_src_kernel_taps(void)
+{
+    return src_filter ? (unsigned)src_filter[0].taps_per_block : 0u;
+}
 /* Session 14 double-buffer witnesses (REVERT with the double-buffer). */
-unsigned csd_ups_diag_push_n(void)     { return ups_st ? ups_st->pushn : 0u; }
-unsigned csd_ups_diag_push_over(void)  { return ups_st ? ups_st->pushov : 0u; }
-unsigned csd_ups_diag_rate_calls(void)      { return s_rate_calls; }
-unsigned csd_ups_diag_last_req_hz(void)     { return s_last_req_hz; }
+unsigned csd_src_diag_push_n(void)     { return src_st ? src_st->pushn : 0u; }
+unsigned csd_src_diag_push_over(void)  { return src_st ? src_st->pushov : 0u; }
+unsigned csd_src_diag_rate_calls(void)      { return s_rate_calls; }
+unsigned csd_src_diag_last_req_hz(void)     { return s_last_req_hz; }
 /* REVERT(s15-diag): reconfigure attribution witnesses. */
-unsigned csd_ups_diag_rc_total(void)        { return s_rc_total; }
-unsigned csd_ups_diag_rc_site(unsigned i)   { return (i < 4u) ? s_rc_site[i] : 0u; }
-unsigned csd_ups_diag_rc_last(void)         { return s_rc_last; }
+unsigned csd_src_diag_rc_total(void)        { return s_rc_total; }
+unsigned csd_src_diag_rc_site(unsigned i)   { return (i < 4u) ? s_rc_site[i] : 0u; }
+unsigned csd_src_diag_rc_last(void)         { return s_rc_last; }
 /* REVERT(s16-diag): indexed block-granularity ring witnesses (bit5-written).
  * 0/1 = last-4 pop-block zero histograms per channel, packed 8 bits each,
  * newest in bits 0-7, saturating at 255; 2/3 = cumulative zero pops L/R;
  * 4 = last commit base; 5/6 = occ after last commit L/R; 7 = stale-region
  * overwrite count. */
-unsigned csd_ups_diag_s16(unsigned i)
+unsigned csd_src_diag_s16(unsigned i)
 {
     switch (i) {
     case 0u: case 1u: {
@@ -1808,7 +1935,7 @@ unsigned csd_ups_diag_s16(unsigned i)
  * freeze-on-full pins the FIRST events, whose absolute indices the xsim
  * oracle models exactly via BASE?. Heap-allocated at probe-enable (SCPI
  * thread only) because tile DP-relative statics hit the 32 KiB window
- * next to ups_blob/kstage. Armed-only; four stores per event.
+ * next to src_blob/kstage. Armed-only; four stores per event.
  * REVERT: delete this block, the hooks, and the PROBE/BASE/POP?/FEED?
  * handlers. */
 volatile int32_t (*s_probe_pop)[2]  = 0;
@@ -1819,7 +1946,7 @@ volatile unsigned s_rec_on;   /* record only AFTER the clean-start reconfigure *
 volatile unsigned s_probe_reconfigs;
 volatile unsigned s_probe_pre;   /* feed CALLS before the first nonzero feed */
 volatile unsigned s_probe_fidx;  /* engine block index when the first feed landed */
-volatile unsigned s_probe_dumpfidx; /* DIAG:UPSAMPLing:DUMP? reader (REVERT) */
+volatile unsigned s_probe_dumpfidx; /* DIAG:SRC:DUMP? reader (REVERT) */
 volatile unsigned s_abs_feed, s_abs_calls;
 volatile unsigned *s_probe_fev_t;
 volatile unsigned s_probe_fev_tot;
@@ -1829,8 +1956,8 @@ volatile unsigned s_feed_abs;      /* absolute feed pairs since PROBE arm */
 volatile unsigned s_probe_armfidx;
 /* ---- trigger-time state snapshot (2026-11-12, decisive capture) ---------
  * Everything the engine output depends on BEFORE the first scored pop:
- * fd FIR history (ups_blob), in-flight input window (ups_in), the delivery
- * ring and cursors (ups_q/rd/occ/last), and the per-phase FIFO head.
+ * fd FIR history (src_blob), in-flight input window (src_in), the delivery
+ * ring and cursors (src_q/rd/occ/last), and the per-phase FIFO head.
  * Copied by the trigger; replayed by the xsim oracle verbatim, which is
  * then driven ONLY by post-trigger events. No pre-trigger history is ever
  * assumed again (ev1: a ~9-feed residual from drain audio outside the
@@ -1857,32 +1984,32 @@ void csd_probe_snapshot(void)
          * running checksum feed() maintains on the task core. */
         unsigned wc = 0u;
         for (unsigned c = 0u; c < 2u; c++)
-            for (unsigned k = 0u; k < CSD_UPS_FRAME_ADVANCE; k++)
-                wc = (wc ^ (unsigned)ups_in[c][k]) + 0x9E3779B9u;
+            for (unsigned k = 0u; k < CSD_SRC_FRAME_ADVANCE; k++)
+                wc = (wc ^ (unsigned)src_in[c][k]) + 0x9E3779B9u;
         s_probe_wchk_snap = wc;
         s_probe_wchk_run = s_probe_wchk;
     }
     if (!csd_probe_snap) { csd_probe_snap_calls = 1000u + csd_probe_snap_calls;
                            return; }
     unsigned w = 0u;
-    const unsigned R = ups_phases;
+    const unsigned R = src_phases;
     s_snap_entry += 1u;                      /* dp129 */
     s_snap_progress = 1u;                    /* dp129 */
     csd_probe_snap[w++] = R;
-    csd_probe_snap[w++] = ups_fidx;
+    csd_probe_snap[w++] = src_fidx;
     s_snap_progress = 2u;                    /* dp129 */
     /* dp122 REVERT: what does THIS core see when writing the header? */
-    s_witness_stptr    = (unsigned)(uintptr_t)ups_st;
-    s_witness_heapok   = ups_heap_ok;
-    s_witness_fidx_cap = ups_fidx;
-    s_witness_winw0    = (unsigned)ups_in[0][0];
+    s_witness_stptr    = (unsigned)(uintptr_t)src_st;
+    s_witness_heapok   = src_heap_ok;
+    s_witness_fidx_cap = src_fidx;
+    s_witness_winw0    = (unsigned)src_in[0][0];
     for (unsigned c = 0u; c < 2u; c++)
-        for (unsigned i = 0u; i < CSD_UPS_FRAME_ADVANCE; i++)
-            csd_probe_snap[w++] = (unsigned)ups_in[c][i];
+        for (unsigned i = 0u; i < CSD_SRC_FRAME_ADVANCE; i++)
+            csd_probe_snap[w++] = (unsigned)src_in[c][i];
     for (unsigned c = 0u; c < 2u; c++) {
-        csd_probe_snap[w++] = ups_rd[c];
-        csd_probe_snap[w++] = ups_occ_of(c);   /* REVERT(dp206): exact */
-        csd_probe_snap[w++] = (unsigned)ups_last[c];
+        csd_probe_snap[w++] = src_rd[c];
+        csd_probe_snap[w++] = src_occ_of(c);   /* REVERT(dp206): exact */
+        csd_probe_snap[w++] = (unsigned)src_last[c];
     }
     /* THE DELIVERY RING ITSELF (dp91 fo1): rows 0..93 matched only
      * because both sides were silent; the first non-zero device pop came
@@ -1897,8 +2024,8 @@ void csd_probe_snapshot(void)
          * core reads zeros. Discriminate visibility vs nested-index codegen
          * (DP-relative addressing) by walking one base pointer. REVERT. */
         unsigned rc = 0u, rn = 0u;
-        const int32_t *flat = ups_qp[0];
-        for (unsigned i = 0u; i < 2u * ups_ring_w; i++) {
+        const int32_t *flat = src_qp[0];
+        for (unsigned i = 0u; i < 2u * src_ring_w; i++) {
             unsigned v = (unsigned)flat[i];
             if (v) rn++;
             rc = (rc ^ v) * 0x01000193u;
@@ -1906,8 +2033,8 @@ void csd_probe_snapshot(void)
         s_probe_ring_direct_crc = rc;
         s_probe_ring_direct_nz  = rn;
     }
-    {   const int32_t *fq = ups_qp[0];   /* dp119 flat walk */
-        for (unsigned i = 0u; i < 2u * ups_ring_w; i++) {
+    {   const int32_t *fq = src_qp[0];   /* dp119 flat walk */
+        for (unsigned i = 0u; i < 2u * src_ring_w; i++) {
             csd_probe_snap[w++] = (unsigned)fq[i];
             if ((i & 63u) == 0u) s_snap_progress = w;   /* dp129 */
         }
@@ -1915,12 +2042,12 @@ void csd_probe_snapshot(void)
     }
     for (unsigned p = 0u; p < R; p++)
         for (unsigned c = 0u; c < 2u; c++) {
-            csd_probe_snap[w++] = ups_data[p][c].head_index;
+            csd_probe_snap[w++] = src_data[p][c].head_index;
             /* dp89 OFFS witness: the vendor fd layout lives ENTIRELY in
              * the blob (headers at [0], data from +4, prev_td @262,
              * overlap @390 -> live extent 518). Dumping only
              * MAX_DATA_WORDS(456) truncated the overlap history. */
-            {   const int32_t *fb = &ups_blob[p][c][0];  /* dp119 flat */
+            {   const int32_t *fb = &src_blob[p][c][0];  /* dp119 flat */
                 for (unsigned i = 0u; i < CSD_SNAP_DUMP; i++) {
                     csd_probe_snap[w++] = (unsigned)fb[i];
                     if ((i & 63u) == 0u) s_snap_progress = 200000u + w; /* dp129 */
@@ -1930,9 +2057,9 @@ void csd_probe_snapshot(void)
              * so only the three descriptors cross the wire (dp88: the
              * seed left block_count/frame_advance at 0 — compute walked
              * an uninitialized window and xsim died at 0x28220) */
-            csd_probe_snap[w++] = ups_data[p][c].td_block_length;
-            csd_probe_snap[w++] = ups_data[p][c].block_count;
-            csd_probe_snap[w++] = ups_data[p][c].frame_advance;
+            csd_probe_snap[w++] = src_data[p][c].td_block_length;
+            csd_probe_snap[w++] = src_data[p][c].block_count;
+            csd_probe_snap[w++] = src_data[p][c].frame_advance;
             /* dp142: pad word now carries the DEVICE data offset
              * (data_blocks[0].data - blob base). Vendor init aligns the
              * data region to 8 bytes, so the offset depends on the heap
@@ -1941,8 +2068,8 @@ void csd_probe_snapshot(void)
              * MAC read at its own (+2 shifted) -> every computed block
              * diverged (in1). */
             csd_probe_snap[w++] = (unsigned)(
-                ((uintptr_t)ups_data[p][c].data_blocks[0].data
-                 - (uintptr_t)&ups_blob[p][c][0]) / 4u);
+                ((uintptr_t)src_data[p][c].data_blocks[0].data
+                 - (uintptr_t)&src_blob[p][c][0]) / 4u);
         }
     {   /* dp111 REVERT: CRC + nonzero count of the payload region as
          * THIS core just wrote it. If nz is large at capture but the
@@ -1974,14 +2101,14 @@ void csd_probe_enable(unsigned on)             /* also resets (pre-run) */
          * overlapping 4th+ blocks (dp79/ht1) can no longer alias a live
          * ring over the snapshot arena. */
         unsigned total = 0u;
-        const unsigned oq = total;  total = ups_bump(total + 2u * CSD_PROBE_RING * 2u);
-        const unsigned osp = total; total = ups_bump(total + CSD_SNAP_HDR);
-        const unsigned opp = total; total = ups_bump(total + CSD_PROBE_RING * 2u);
-        const unsigned ofp = total; total = ups_bump(total + CSD_PROBE_FRING * 2u);
-        const unsigned ofe = total; total = ups_bump(total + CSD_PROBE_EV);
-        const unsigned ope = total; total = ups_bump(total + CSD_PROBE_RING);
+        const unsigned oq = total;  total = src_bump(total + 2u * CSD_PROBE_RING * 2u);
+        const unsigned osp = total; total = src_bump(total + CSD_SNAP_HDR);
+        const unsigned opp = total; total = src_bump(total + CSD_PROBE_RING * 2u);
+        const unsigned ofp = total; total = src_bump(total + CSD_PROBE_FRING * 2u);
+        const unsigned ofe = total; total = src_bump(total + CSD_PROBE_EV);
+        const unsigned ope = total; total = src_bump(total + CSD_PROBE_RING);
         probe_heap_total = total;              /* dp126 witness */
-        unsigned *mb = ups_alloc(total * 4u);
+        unsigned *mb = src_alloc(total * 4u);
         if (!mb) { csd_probe_en_stat = 2u; return; }
         s_probe_qpop1_buf = (unsigned (*)[CSD_PROBE_RING])(void *)(mb + oq);
         s_probe_snapbuf = mb + osp;
@@ -1999,7 +2126,7 @@ void csd_probe_enable(unsigned on)             /* also resets (pre-run) */
     s_feed_abs = 0u;    /* absolute feed history rebases with the rings */
     csd_probe_snap_words = 0u;
     if (csd_probe_snap) csd_probe_snap[0] = 0u;  /* poison: n() infers */
-    s_probe_armfidx = ups_st ? ups_fidx : 0u;  /* dp121: state may not be allocated yet */  /* feed-grid phase at arm: the oracle must
+    s_probe_armfidx = src_st ? src_fidx : 0u;  /* dp121: state may not be allocated yet */  /* feed-grid phase at arm: the oracle must
                                   * resume the SAME 128-block boundary, not
                                   * restart it (measured ev1: a constant
                                   * phase offset of ~9 feeds — 165/256
@@ -2087,7 +2214,24 @@ unsigned csd_probe_dump(unsigned off, unsigned cnt, int is_pop)
     }
     volatile int32_t (*ring)[2] = is_pop ? s_probe_pop : s_probe_feed;
     int o = 0;
-    if (!ring) return 0u;
+    if (!ring) {
+        /* BENCH RECORDER fallback: the heap rings are unavailable on this
+         * board (probe_en=2), so serve the static first-blocks capture. */
+        const int32_t (*xt)[2] = is_pop ? s_xt_out : s_xt_in;
+        const unsigned tot = is_pop ? s_xt_out_tot : s_xt_in_tot;
+        const unsigned nn = (tot > CSD_XT_ROWS) ? CSD_XT_ROWS : tot;
+        const unsigned base_xt = tot - nn;      /* oldest row in the window */
+        for (unsigned i = 0u; i < cnt; i++) {
+            const unsigned idx = off + i;
+            if (idx >= nn) break;
+            const unsigned k = (base_xt + idx) & (CSD_XT_ROWS - 1u);
+            const int wr = snprintf(s_probe_dump + o, sizeof s_probe_dump - (unsigned)o,
+                                    "%s%d,%d", i ? ";" : "", xt[k][0], xt[k][1]);
+            if (wr <= 0 || (unsigned)wr >= sizeof s_probe_dump - (unsigned)o) break;
+            o += wr;
+        }
+        return (unsigned)o;
+    }
     if (is_pop) {
         n = s_probe_pop_n;
     } else {

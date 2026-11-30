@@ -88,7 +88,17 @@ typedef enum
      * so the truth is the tile[0] owner's s_filter_bits. Reply: preset
      * value, reg 7 [7:5] (6 = hybrid, 0 = linear). Appended per the
      * positional-enum rule. */
-    AUDIOHW_CMD_FILTER_STATE
+    AUDIOHW_CMD_FILTER_STATE,
+    /* CODEC REGISTER-WRITE LOG (2026-11-29). Every ES9219Q write -- init
+     * script, per-rate script, SCPI proxy, reg-7 composer -- is recorded in a
+     * tile[0] ring, because the chip's I2C readback is dead (all regs 0x00) and
+     * a write that never happened cannot be distinguished from a write that
+     * did nothing. Purpose: diff the write stream between two configurations
+     * that play differently (native 384k vs forced 384k). CLEAR resets the
+     * ring; GET returns {count, reg, val} for one index, reg 0x10000+r marks a
+     * PLL/SYNC write. Appended per the positional-enum rule above. */
+    AUDIOHW_CMD_REGS_CLEAR,
+    AUDIOHW_CMD_REGS_GET
 } audioHwCmd_t;
 
 /** Starts an I2C master server task. Must be started *before* the tile[1] csd_AudioHwInit calls. 

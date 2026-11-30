@@ -8,7 +8,7 @@
  * hot DP object above them -- the csd_eq_ring SPSC words and the software-
  * LRCLK loop's own state -- by up to 0x63e8 bytes (measured, maps of the two
  * images in ~/.hermes/cache/scratch: rin/rout/wr_pub/rd/done/engaged, all
- * per-frame hot on the zero-margin bit-timed core, moved +25 KB; ups_blob
+ * per-frame hot on the zero-margin bit-timed core, moved +25 KB; src_blob
  * +8.4 KB). The bit-timed loop's own instructions are identical between the
  * two images, so the RED regression was layout, not code: the DAC stream
  * shifted 1-3 bit clocks against the free-running ADC1 receiver, regrouping

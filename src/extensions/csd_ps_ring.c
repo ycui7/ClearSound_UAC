@@ -6,8 +6,8 @@
  * the floor never binds and LRCLK/ADC/mic-shipping self-pace at 0.61-0.80x
  * wire while USB consumes at the host rate -> ~39% zero-filled mic stream,
  * time-warped sample instants, split tone + 32k/Nyquist images. The last
- * ~66 ticks of the deficit are the two csd_ups_slot() pop calls, dominated
- * by the UNCONDITIONAL pop-path diagnostics inside csd_ups_block.c
+ * ~66 ticks of the deficit are the two csd_src_slot() pop calls, dominated
+ * by the UNCONDITIONAL pop-path diagnostics inside csd_src_block.c
  * (off-limits). Attribution proof: short-circuiting the two pop calls
  * (CSD_PROBE_NOSLOT) locks the loop at 384,131 it/s — floor binding.
  * dp161 moves the pops to a producer thread; the wire loop only claims
@@ -26,7 +26,7 @@
  *
  * REVERT(dp161 2026-11-13): delete this file + csd_ps_thread.xc, the
  * externs + csd_ps_thread() par branch + two csd_ps_claim call sites in
- * xua_audiohub.xc; restore direct csd_ups_slot calls under ratio>1.
+ * xua_audiohub.xc; restore direct csd_src_slot calls under ratio>1.
  */
 #include <xs1.h>
 
@@ -59,10 +59,10 @@ unsigned g_csd_ps_repeat    = 0;   /* consumer saw lead > ring (anomaly)   */
 unsigned g_csd_ps_starve    = 0;   /* consumer found nothing new           */
 unsigned g_csd_ps_overwrite = 0;   /* producer exceeded lead, published    */
 
-/* application side (csd_ups_block.c) */
-extern int      csd_ups_slot(unsigned ch, int w);
-extern int      csd_ups_pop_active(unsigned ch, int w); /* REVERT(dp198) */
-extern unsigned csd_ups_active(void);
+/* application side (csd_src_block.c) */
+extern int      csd_src_slot(unsigned ch, int w);
+extern int      csd_src_pop_active(unsigned ch, int w); /* REVERT(dp198) */
+extern unsigned csd_src_active(void);
 
 static inline unsigned ps_ldw_seq(void)
 { unsigned v; asm volatile("ldw %0, dp[g_csd_ps_seq]" : "=r"(v)); return v; }
@@ -88,7 +88,7 @@ void     csd_ps_note_overwrite(void){ g_csd_ps_overwrite++; }
  * stores are atomic, so the reader never sees a half pair as complete:
  * a seq move between the reader's two seq reads = torn read -> retry).
  * g_csd_ps_active is refreshed here (every 16th pass) so the wire sites
- * read a global instead of calling csd_ups_active() (dp187 hoist moved
+ * read a global instead of calling csd_src_active() (dp187 hoist moved
  * further off the wire thread; bounded 16-frame enable transient, same
  * rule dp185 already accepted). */
 /* REVERT(dp196): stores via asm stw. The only READERS of these variables
@@ -130,7 +130,7 @@ unsigned csd_ps_fresh_get(void)
  * clamp. dp198 paces passes == wire frames on this beat instead. */
 unsigned csd_ps_wire_get(void) { return g_csd_wire_n; }
 /* REVERT(dp198): controller attribution witnesses (csd_ps_thread.xc;
- * printed by DIAG:UPSAMPLing:PACE? tail). */
+ * printed by DIAG:SRC:PACE? tail). */
 unsigned g_csd_p_err = 0, g_csd_p_dwl = 0, g_csd_p_ptkxi = 0;
 unsigned g_csd_p_tdl = 0, g_csd_p_pndl = 0;   /* REVERT(dp198): wait-effect */
 
@@ -156,15 +156,15 @@ static unsigned s_ub_last = 0u;
 static unsigned s_ub_mic[2] = {0u, 0u};   /* ECHO 2 never writes it */
 /* REVERT(dp201 2026-11-13): producer-pass attribution, PROBE bit4 gated.
  * pop2/passn: both pops from produce_pair (excludes the pop-internal
- * regions timed separately in csd_ups_block.c — together they bracket the
+ * regions timed separately in csd_src_block.c — together they bracket the
  * pop cost). ubm/ubmn: the UserBufferManagement call actually made
  * (consume-once: ubmn counts real calls, so ubm/ubmn = t/call). PACE?
  * fields 31-42. */
 unsigned g_csd_p_pop2 = 0, g_csd_p_passn = 0;
 unsigned g_csd_p_ubm = 0, g_csd_p_ubmn = 0;
-extern unsigned csd_ups_now(void);
+extern unsigned csd_src_now(void);
 extern unsigned g_csd_probe_mask;
-extern volatile unsigned s_pass_pm;   /* csd_ups_block.c: per-pass mask
+extern volatile unsigned s_pass_pm;   /* csd_src_block.c: per-pass mask
                                        * snapshot (s16 close-out lean-gate) */
 void csd_ub_consume_if_new(void)
 {
@@ -178,9 +178,9 @@ void csd_ub_consume_if_new(void)
     if (chk != sq) { return; }             /* wire re-opened: retry next */
     s_ub_last = sq;
     unsigned pair[2] = { l0, l1 };
-    unsigned t_u = (g_csd_probe_mask & 16u) ? csd_ups_now() : 0u;  /* REVERT(dp201) */
+    unsigned t_u = (g_csd_probe_mask & 16u) ? csd_src_now() : 0u;  /* REVERT(dp201) */
     UserBufferManagement(pair, s_ub_mic);
-    if (g_csd_probe_mask & 16u) { g_csd_p_ubm += csd_ups_now() - t_u;  /* REVERT(dp201) */
+    if (g_csd_probe_mask & 16u) { g_csd_p_ubm += csd_src_now() - t_u;  /* REVERT(dp201) */
                                   g_csd_p_ubmn++; }
 }
 
@@ -202,10 +202,10 @@ void csd_ps_produce_pair(void)
     /* Session 16 close-out: ONE mask read per pass (dp204 lean-gate rule)
      * published for the pop path's gated sites (s_pass_pm). */
     s_pass_pm = g_csd_probe_mask;
-    unsigned t_p = (s_pass_pm & 16u) ? csd_ups_now() : 0u;   /* REVERT(dp201) */
-    unsigned w0 = (unsigned)csd_ups_pop_active(0u, 0);   /* REVERT(dp198) */
-    unsigned w1 = (unsigned)csd_ups_pop_active(1u, 0);
-    if (s_pass_pm & 16u) { g_csd_p_pop2 += csd_ups_now() - t_p;  /* REVERT(dp201) */
+    unsigned t_p = (s_pass_pm & 16u) ? csd_src_now() : 0u;   /* REVERT(dp201) */
+    unsigned w0 = (unsigned)csd_src_pop_active(0u, 0);   /* REVERT(dp198) */
+    unsigned w1 = (unsigned)csd_src_pop_active(1u, 0);
+    if (s_pass_pm & 16u) { g_csd_p_pop2 += csd_src_now() - t_p;  /* REVERT(dp201) */
                                   g_csd_p_passn++; }
     /* REVERT(dp207): publish without the two cross-tile LOADS the
      * `seq += 1` RMWs implied. WHY: armed 192k needs one producer pass per
@@ -225,14 +225,14 @@ void csd_ps_produce_pair(void)
     g_csd_ps_mbox_seq = s_pub_seq;            /* even = pair complete */
     s_produced_local++;
     g_csd_ps_seq = s_produced_local;          /* pass rate (PACE?) */
-    if ((s_act_n++ & 15u) == 0u) { g_csd_ps_active = csd_ups_active(); }
+    if ((s_act_n++ & 15u) == 0u) { g_csd_ps_active = csd_src_active(); }
 }
 
 /* Consumer — audiohub wire loop, ratio>1 only. ch 0 = L half-frame claims
  * the next pair (non-blocking; on underflow REPEAT the latched pair and
  * count the starve); ch 1 = R half-frame returns the latch's second word.
  * Not engaged (transient before the blob engages): stock pass-through via
- * csd_ups_slot, which returns w untouched. */
+ * csd_src_slot, which returns w untouched. */
 static int s_latch0 = 0;               /* consumer-private */
 /* REVERT(dp187): active flag and R word exported for the R site — the
  * audiohub R claim was a cross-TU call whose body was one register return
@@ -247,12 +247,12 @@ int csd_ps_claim(unsigned ch, int w)
 {
     if (ch == 0u)
     {
-        /* REVERT(dp187): csd_ups_active() only flips on cold-path client
+        /* REVERT(dp187): csd_src_active() only flips on cold-path client
          * enable/disable; refresh every 16th claim (≈42 us at 384 kHz) —
          * a mid-flip costs at most a 16-frame word, same bounded-transient
          * rule the dp185 hoist already accepted. */
-        if ((s_claim_n++ & 15u) == 0u) { g_csd_ps_active = csd_ups_active(); }
-        if (!g_csd_ps_active) { return csd_ups_slot(0u, w); }
+        if ((s_claim_n++ & 15u) == 0u) { g_csd_ps_active = csd_src_active(); }
+        if (!g_csd_ps_active) { return csd_src_slot(0u, w); }
         unsigned want = g_csd_ps_consumed;
         unsigned seq = ps_ldw_seq();
         if (seq != want)
@@ -271,6 +271,6 @@ int csd_ps_claim(unsigned ch, int w)
     }
     /* REVERT(dp187): ch==1 path unused since the R site reads
      * g_csd_ps_latch1 directly; kept so a revert is one line at the site. */
-    if (!g_csd_ps_active) { return csd_ups_slot(1u, w); }
+    if (!g_csd_ps_active) { return csd_src_slot(1u, w); }
     return g_csd_ps_latch1;
 }

@@ -116,9 +116,9 @@ int csd_diag_pw_timeout_get(void);
  * returns what actually happened: applied 1 only when the codec is genuinely
  * being fed a 384 kHz or 352.8 kHz frame clock. get() reports current state
  * without changing it. */
-int  csd_diag_ups_set(unsigned want, unsigned persist, unsigned *applied,
+int  csd_diag_src_set(unsigned want, unsigned persist, unsigned *applied,
                       unsigned *samfreq, unsigned *refusals);
-void csd_diag_ups_get(unsigned *applied, unsigned *samfreq, unsigned *refusals);
+void csd_diag_src_get(unsigned *applied, unsigned *samfreq, unsigned *refusals);
 /* Re-run tile[0]'s single volume applier so a trim change reaches regs 15/16.
  * Requests recomputation; it never writes a volume register itself. */
 void csd_diag_vol_reapply(void);
@@ -145,5 +145,12 @@ int csd_diag_identity_snapshot(csd_id_snapshot_t * unsafe snap);
 int csd_diag_identity_snapshot(csd_id_snapshot_t *snap);
 #endif
 int csd_diag_reg_write(unsigned reg, unsigned val);
+/* Codec register-write log (tile[0] ring). clear() resets it; get() returns the
+ * entry count and fills reg/val for one index (reg carries 0x10000 for a
+ * PLL/SYNC-device write). Used to diff the write stream between two
+ * configurations -- the chip's I2C readback is dead, so writes are the only
+ * evidence of what the codec was told. */
+void     csd_diag_reglog_clear(void);
+unsigned csd_diag_reglog_get(unsigned idx, unsigned *reg, unsigned *val);
 
 #endif /* __csd_diag_h__ */

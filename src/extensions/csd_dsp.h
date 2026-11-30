@@ -28,6 +28,8 @@ unsigned csd_dsp_diag_dop_latched(void);
 /** Presets: 0 OFF (byte-exact), 1 DELAY-only (linear-phase group delay, no
  *  boost — A3 structure validation), >=2 FIR shelf (B1). */
 void csd_dsp_set_preset(unsigned p);
+void csd_dsp_set_eq_en(unsigned en);      /* SCPI v2: EQ:STATe gate            */
+unsigned csd_dsp_get_eq_en(void);
 unsigned csd_dsp_get_preset(void);
 
 /** Host kernel aperture (DIAG:DSP:COEFFicient, 2026-11-10 owner directives).

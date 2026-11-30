@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Behaviour test for the upsampling polyphase bank's index identity.
 
-csd_ups_block.c computes, per input block of frame_advance N and ratio R:
+csd_src_block.c computes, per input block of frame_advance N and ratio R:
     q[(j << log2(R)) + p] = conv_k(x, h[k::R])[j]
 and the wire pops q in index order. Asserted here against the ground truth:
 a by-R upsampled signal is the FULL prototype convolved with the zero-stuffed
@@ -55,8 +55,8 @@ def check_ratio(R):
 def check_conf_geometry():
     """The firmware refuses a bank whose window does not cover frame_advance;
     the shipped conf must not trip that refusal."""
-    conf = open(os.path.join(g.OUT_DIR, "csd_ups_block_conf.h")).read()
-    rows = re.findall(r"\{ coef_blocks_csdups_r(\d+)p(\d+), "
+    conf = open(os.path.join(g.OUT_DIR, "csd_src_block_conf.h")).read()
+    rows = re.findall(r"\{ coef_blocks_csdsrc_r(\d+)p(\d+), "
                       r"(\d+), (\d+), (\d+), (\d+), (\d+),", conf)
     assert rows, "conf has no phase rows"
     seen = set()

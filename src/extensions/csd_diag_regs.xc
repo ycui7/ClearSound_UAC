@@ -26,7 +26,7 @@
 #include <stdint.h>
 #include "csd_diag.h"
 #include "clearsounddac_board.h"
-#include "csd_ups_block.h"   /* csd_ups_diag_in_hz/out_hz for the ovr8 gate (REVERT with it) */
+#include "csd_src_block.h"   /* csd_src_diag_in_hz/out_hz for the ovr8 gate (REVERT with it) */
 
 /* Bound in src/core/user_main.h (unsafe cast of c_audiohw[4]). */
 extern unsafe chanend uc_audiohw_diag;
@@ -295,7 +295,7 @@ int csd_diag_identity_snapshot(csd_id_snapshot_t *snap)
  * takes FSR = frame clock and derives its target rate as FSR/8 (datasheet
  * v1.3 Table 3). A refusal is reported, not hidden: applied comes back 0 and
  * refusals increments. */
-int csd_diag_ups_set(unsigned want, unsigned persist, unsigned *applied,
+int csd_diag_src_set(unsigned want, unsigned persist, unsigned *applied,
                      unsigned *samfreq, unsigned *refusals)
 {
     unsigned a = 0u, sf = 0u, rf = 0u;
@@ -303,9 +303,9 @@ int csd_diag_ups_set(unsigned want, unsigned persist, unsigned *applied,
      * the engine rates are stale; the board's rate-change re-grant then
      * carries the correct flag. Judge from the engine's current pair.
      * REVERT with the ovr8 word. */
-    const unsigned in_hz = csd_ups_diag_in_hz();
+    const unsigned in_hz = csd_src_diag_in_hz();
     const unsigned ovr8 =
-        (in_hz != 0u && csd_ups_diag_out_hz() == 8u * in_hz) ? 1u : 0u;
+        (in_hz != 0u && csd_src_diag_out_hz() == 8u * in_hz) ? 1u : 0u;
     unsafe {
         uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_UPS_SET;
         uc_audiohw_diag <: (want ? 1u : 0u);
@@ -321,7 +321,7 @@ int csd_diag_ups_set(unsigned want, unsigned persist, unsigned *applied,
     return 1;
 }
 
-void csd_diag_ups_get(unsigned *applied, unsigned *samfreq, unsigned *refusals)
+void csd_diag_src_get(unsigned *applied, unsigned *samfreq, unsigned *refusals)
 {
     unsigned a = 0u, sf = 0u, rf = 0u;
     unsafe {
@@ -333,6 +333,26 @@ void csd_diag_ups_get(unsigned *applied, unsigned *samfreq, unsigned *refusals)
     if (applied)  *applied  = a;
     if (samfreq)  *samfreq  = sf;
     if (refusals) *refusals = rf;
+}
+
+void csd_diag_reglog_clear(void)
+{
+    unsafe { uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_REGS_CLEAR; }
+}
+
+unsigned csd_diag_reglog_get(unsigned idx, unsigned *reg, unsigned *val)
+{
+    unsigned n = 0u, r = 0u, v = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_REGS_GET;
+        uc_audiohw_diag <: idx;
+        uc_audiohw_diag :> n;
+        uc_audiohw_diag :> r;
+        uc_audiohw_diag :> v;
+    }
+    if (reg) *reg = r;
+    if (val) *val = v;
+    return n;
 }
 
 int csd_diag_reg_write(unsigned reg, unsigned val)

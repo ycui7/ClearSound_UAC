@@ -24,7 +24,7 @@
 #include "csd_identity.h"
 #include "csd_gen.h"
 #include "csd_power.h"          /* POWER:TIMEout, owner case 14 */
-#include "csd_ups_block.h"  /* DIAG:UPSAMPLing, the DSP block engine behind it */
+#include "csd_src_block.h"  /* DIAG:SRC, the DSP block engine behind it */
 /* L/R trim persistence (TODO 3) is reached through csd_diag.h's proxy calls,
  * never by including csd_trim_store.h: that header's entry points drive the
  * tile[0] SQI ports and may only be called by the tile[0] codec server. */
@@ -932,7 +932,7 @@ static SCPI_FPTR_CMD scpi_result_t dsp_clear(scpi_t *context)
 }
 
 /* ---- DEBUG:REPLY? -- the transport's own loss counters (2026-11-10) ------
- * WHY: a DIAG:UPSAMPLing:INFO? came back with 83 of 95 fields while every
+ * WHY: a DIAG:SRC:INFO? came back with 83 of 95 fields while every
  * witness delta computed from it was garbage. The client, the format string
  * and the ring had to be told apart, and only the device's own counters can
  * do it: reply_drops counts bytes the producer threw away because the ring
@@ -1018,7 +1018,7 @@ static SCPI_FPTR_CMD scpi_result_t set_dsp(scpi_t *context)
     }
 #if defined(CSD_RELEASE) && CSD_RELEASE
     /* RELEASE image: the DSP path is pinned (preset 0, engine unarmed in
-     * csd_ups_block.c / csd_dsp.xc), so there is nothing to install a preset
+     * csd_src_block.c / csd_dsp.xc), so there is nothing to install a preset
      * into. The command is ACCEPTED -- a host script must not have to know
      * the build -- and discarded; DIAG:DSP:PRESet? keeps answering 0, which
      * is the truth here. Nothing else in the DSP's own code is stubbed: its
@@ -2260,7 +2260,7 @@ static SCPI_FPTR_CMD scpi_result_t gen_reject_q(scpi_t *context)
 
 #endif /* !SPECIALTYCIRCUITS_RELEASE: MIXer counters, DIAG:I2S, probes */
 
-/* ---- DIAG:UPSAMPLing -- XMOS 8x upsampling + ES9219Q internal FIR bypass --
+/* ---- DIAG:SRC -- XMOS 8x upsampling + ES9219Q internal FIR bypass --
  *
  * ONE control, not two. Enabling the chip's OSF bypass without feeding it 8x
  * data starves the modulators, and feeding it 8x data with its FIR still
@@ -2276,24 +2276,24 @@ static SCPI_FPTR_CMD scpi_result_t gen_reject_q(scpi_t *context)
  * stream rate. A silent refusal would be the worst possible failure here.
  *
  * Rows live outside the release gate on purpose: this is a product control. */
-static void ups_reply(scpi_t *context)
+static void src_reply(scpi_t *context)
 {
     unsigned ap = 0u, sf = 0u, rf = 0u;
-    csd_diag_ups_get(&ap, &sf, &rf);
+    csd_diag_src_get(&ap, &sf, &rf);
     char buf[512];
     int n = snprintf(buf, sizeof(buf), "%u,%u,%u,%u,%u",
-                     csd_ups_is_enabled(), ap, sf, rf, csd_ups_diag_refusals());
+                     csd_src_is_enabled(), ap, sf, rf, csd_src_diag_refusals());
     if (n > 0) SCPI_ResultCharacters(context, buf, n);
 }
 
-static SCPI_FPTR_CMD scpi_result_t ups_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_q(scpi_t *context)
 {
-    ups_reply(context);
+    src_reply(context);
     return SCPI_RES_OK;
 }
 
 /* 2026-11-09, ratio 2 bring-up: read-only truth table for the upsampler.
- * WHY: DIAG:UPSAMPLing:STATe? reports the CODEC's OSF grant as field 2, so it
+ * WHY: DIAG:SRC:STATe? reports the CODEC's OSF grant as field 2, so it
  * cannot distinguish 'interpolator armed and pacing' from 'never armed, pacer
  * pinned to 1'. That blind spot cost a full day: the wire emitted one word per
  * host frame at every setting of that flag while it read 1,1,384000,0,0.
@@ -2331,7 +2331,7 @@ extern unsigned xua_csd_clk_hist_ok(unsigned i);
  * 192 kHz' from 'the host asked and the mic's 384 kHz request overwrote it'.
  * Reply: reqs,accepted,rejected, then 8 x (hz:ok), oldest slot first is index 0
  * of a wrapping ring. REVERT: delete this callback and its table row. */
-static SCPI_FPTR_CMD scpi_result_t ups_clk_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_clk_q(scpi_t *context)
 {
     char buf[512];
     int n = snprintf(buf, sizeof(buf), "%u,%u,%u",
@@ -2343,7 +2343,7 @@ static SCPI_FPTR_CMD scpi_result_t ups_clk_q(scpi_t *context)
     if (n > 0) SCPI_ResultCharacters(context, buf, n);
     return SCPI_RES_OK;
 }
-/* 2026-11-09 DIAG:UPSAMPLing:DIVider? (assistant). Reports the EXACT triple the
+/* 2026-11-09 DIAG:SRC:DIVider? (assistant). Reports the EXACT triple the
  * audiohub used to program the I2S ports -- curSamFreq, mClk, divide, numBits,
  * dsdMode -- next to what this board tried to force (forced_samFreq,
  * forced_mClk, seq). WHY: the owner's config gate is 'ES9219Q at 384k, ADC1 at
@@ -2356,7 +2356,7 @@ static SCPI_FPTR_CMD scpi_result_t ups_clk_q(scpi_t *context)
 extern unsigned g_csd_div_curSamFreq, g_csd_div_mClk, g_csd_div_divide;
 extern unsigned g_csd_div_numBits, g_csd_div_dsdMode;
 extern unsigned g_csd_forced_samFreq, g_csd_forced_mClk, g_csd_forced_seq;
-static SCPI_FPTR_CMD scpi_result_t ups_div_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_div_q(scpi_t *context)
 {
     char buf[128];
     int n = snprintf(buf, sizeof(buf), "%u,%u,%u,%u,%u,%u,%u,%u",
@@ -2367,7 +2367,7 @@ static SCPI_FPTR_CMD scpi_result_t ups_div_q(scpi_t *context)
     return SCPI_RES_OK;
 }
 
-static SCPI_FPTR_CMD scpi_result_t ups_info_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_info_q(scpi_t *context)
 {
     /* 2026-11-09: widened 192 -> 352. WHY: the mic-phase tail below appends
      * 12 more fields; ten u32 digits + comma per field makes the old size
@@ -2386,19 +2386,19 @@ static SCPI_FPTR_CMD scpi_result_t ups_info_q(scpi_t *context)
                     g_csd_f_skip_n, g_csd_f_armed_n; /* REVERT(dp168) */
     int n = snprintf(buf, sizeof(buf),
                      "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
-                     csd_ups_armed(), csd_ups_is_enabled(), csd_ups_get_want(),
-                     csd_ups_diag_in_hz(), csd_ups_diag_out_hz(),
-                     xua_csd_get_usb_ratio(), csd_ups_diag_frames(),
-                     csd_ups_diag_pops(0u), csd_ups_diag_pops(1u),
-                     csd_ups_diag_repeats(0u), csd_ups_diag_repeats(1u),
-                     csd_ups_diag_occ_high(0u), csd_ups_diag_occ_high(1u),
-                     csd_ups_diag_rate_rejects(),
+                     csd_src_armed(), csd_src_is_enabled(), csd_src_get_want(),
+                     csd_src_diag_in_hz(), csd_src_diag_out_hz(),
+                     xua_csd_get_usb_ratio(), csd_src_diag_frames(),
+                     csd_src_diag_pops(0u), csd_src_diag_pops(1u),
+                     csd_src_diag_repeats(0u), csd_src_diag_repeats(1u),
+                     csd_src_diag_occ_high(0u), csd_src_diag_occ_high(1u),
+                     csd_src_diag_rate_rejects(),
                      /* Block-engine witnesses replacing the 2026-11-09 tile
                       * probe (same four slots, same positions: append-only
                       * alignment rule): computes run, worst compute burst in
                       * 10 ns ticks, rate hand-overs seen, last rate asked. */
-                     csd_ups_diag_blocks(), csd_ups_diag_block_ticks_max(),
-                     csd_ups_diag_rate_calls(), csd_ups_diag_last_req_hz());
+                     csd_src_diag_blocks(), csd_src_diag_block_ticks_max(),
+                     csd_src_diag_rate_calls(), csd_src_diag_last_req_hz());
     /* 2026-11-09 mic decimation phase (owner request). WHY: the rig must be
      * able to prove the phase took effect rather than trust the setter, and
      * INFO? is the one reply the rig already parses positionally.
@@ -2443,9 +2443,9 @@ static SCPI_FPTR_CMD scpi_result_t ups_info_q(scpi_t *context)
     /* REVERT(s15-diag): receive_command wake-code histogram (xua_audiohub.xc). */
     extern unsigned g_csd_cmd_tot, g_csd_cmd_sr, g_csd_cmd_start;
     extern unsigned g_csd_cmd_stop, g_csd_cmd_unh, g_csd_cmd_last;
-    unsigned csd_ups_diag_rc_total(void);
-    unsigned csd_ups_diag_rc_site(unsigned i);
-    unsigned csd_ups_diag_s16(unsigned i); /* REVERT(s16-diag) */
+    unsigned csd_src_diag_rc_total(void);
+    unsigned csd_src_diag_rc_site(unsigned i);
+    unsigned csd_src_diag_s16(unsigned i); /* REVERT(s16-diag) */
     extern unsigned g_csd_w_iter;  /* REVERT(dp203) */
     extern unsigned g_csd_w_dsdn;  /* REVERT(dp203) */
     extern unsigned g_csd_w_portu[2]; /* REVERT(dp203) */
@@ -2551,7 +2551,7 @@ static SCPI_FPTR_CMD scpi_result_t ups_info_q(scpi_t *context)
                       /* REVERT(s15-diag): +11 = cmd_tot, cmd_sr, cmd_start,
                        * cmd_stop, cmd_unh, cmd_last (receive_command wake
                        * codes, xua_audiohub.xc) + rc_total, rc_site0..3
-                       * (ups_reconfigure attribution, csd_ups_block.c).
+                       * (src_reconfigure attribution, csd_src_block.c).
                        * REVERT(s16-diag): trailing comma inside the s15
                        * literal removed (it was the last literal, so it
                        * only emitted a stray separator; as a NON-last
@@ -2689,8 +2689,8 @@ static SCPI_FPTR_CMD scpi_result_t ups_info_q(scpi_t *context)
                        * bound -- passing runs read 0). REVERT: delete. */
                       g_csd_eq_pause_events, g_csd_eq_pause_ticks_max,
                       g_csd_krnl_ramp_events, g_csd_krnl_adopt_timeouts,
-                      csd_ups_diag_tap_fires(), csd_ups_diag_tap_phase(),
-                      csd_ups_diag_tap_slot_eff(),
+                      csd_src_diag_tap_fires(), csd_src_diag_tap_phase(),
+                      csd_src_diag_tap_slot_eff(),
                       /* 2026-11-11 armed-mic feed witnesses (fields 98, 99):
                        * 98 = feed stores done by the UBM feed block (must
                        * grow ~ubm_calls while armed; 0 while disarmed),
@@ -2703,8 +2703,8 @@ static SCPI_FPTR_CMD scpi_result_t ups_info_q(scpi_t *context)
                        * the last compute entered, feed_in_pc 1 while one is
                        * running. A frozen EQ task with feed_in_pc=1 names the
                        * stuck fd_block_fir_compute. */
-                      csd_ups_diag_feed_enter(), csd_ups_diag_feed_pc(),
-                      csd_ups_diag_feed_in_pc(),
+                      csd_src_diag_feed_enter(), csd_src_diag_feed_pc(),
+                      csd_src_diag_feed_in_pc(),
                       g_csd_eq_stalls,   /* 11.11.31 armed flow-control timeouts */
                       /* 7 more (dp160 2026-11-13, armed self-pacing probe):
                        * wire_ticks_val/wire_rem_val = floor stride latched at
@@ -2742,20 +2742,20 @@ g_csd_span_min, g_csd_span_max,
                       g_csd_w_shipz[0], g_csd_w_shipz[1],
                       g_csd_w_exch, g_csd_w_iter, g_csd_w_dsdn,
                       g_csd_w_portu[0], g_csd_w_portu[1],
-                      csd_ups_diag_push_n(), csd_ups_diag_push_over(),
+                      csd_src_diag_push_n(), csd_src_diag_push_over(),
                       /* REVERT(s15-diag): see format block above. */
                       g_csd_cmd_tot, g_csd_cmd_sr, g_csd_cmd_start,
                       g_csd_cmd_stop, g_csd_cmd_unh, g_csd_cmd_last,
-                      csd_ups_diag_rc_total(), csd_ups_diag_rc_site(0),
-                      csd_ups_diag_rc_site(1), csd_ups_diag_rc_site(2),
-                      csd_ups_diag_rc_site(3),
+                      csd_src_diag_rc_total(), csd_src_diag_rc_site(0),
+                      csd_src_diag_rc_site(1), csd_src_diag_rc_site(2),
+                      csd_src_diag_rc_site(3),
                       /* REVERT(s16-diag): block-granularity ring witnesses. */
-                      csd_ups_diag_s16(0u), csd_ups_diag_s16(1u),
-                      csd_ups_diag_s16(2u), csd_ups_diag_s16(3u),
-                      csd_ups_diag_s16(4u), csd_ups_diag_s16(5u),
-                      csd_ups_diag_s16(6u), csd_ups_diag_s16(7u),
-                      csd_ups_diag_s16(8u), csd_ups_diag_s16(9u),
-                      csd_ups_diag_s16(10u), csd_ups_diag_s16(11u),
+                      csd_src_diag_s16(0u), csd_src_diag_s16(1u),
+                      csd_src_diag_s16(2u), csd_src_diag_s16(3u),
+                      csd_src_diag_s16(4u), csd_src_diag_s16(5u),
+                      csd_src_diag_s16(6u), csd_src_diag_s16(7u),
+                      csd_src_diag_s16(8u), csd_src_diag_s16(9u),
+                      csd_src_diag_s16(10u), csd_src_diag_s16(11u),
                       /* REVERT(bp21): see format block above. */
                       g_csd_mir_pub_n, g_csd_mir_copy_n, g_csd_mir_hold_n,
                       /* REVERT(bp31): see format block above. */
@@ -2772,7 +2772,7 @@ g_csd_span_min, g_csd_span_max,
     return SCPI_RES_OK;
 }
 
-/* ---- DIAG:UPSAMPLing:PHASE -- mic decimation phase (owner request 2026-11-09)
+/* ---- DIAG:SRC:PHASE -- mic decimation phase (owner request 2026-11-09)
  *
  * "we need to have phase parameter to pick which sample to output during
  *  the downsample process ... for 48K fs we need to run bit-perfect test 8
@@ -2783,14 +2783,14 @@ g_csd_span_min, g_csd_span_max,
  * so these two rows are the MIDI surface too -- no separate MIDI parsing, by
  * design.
  *
- * Set: DIAG:UPSAMPLing:PHASE <0..7> (8 = back to AUTO). Validated TWICE: the
+ * Set: DIAG:SRC:PHASE <0..7> (8 = back to AUTO). Validated TWICE: the
  * literal range by gen_u32, then against the CURRENT live ratio -- phase
  * >= ratio is
  * rejected with -221 ILLEGAL_PARAMETER_VALUE (a phase that can never fire is
  * a rig bug waiting to read as a silent pass, the vacuous-pass shape this
  * project has been bitten by twice). The host tells rejected from accepted
  * by SYSTem:ERRor:NEXT? (empty queue == accepted) and always by
- * DIAG:UPSAMPLing:PHASE? re-reading what is in effect. The file's own
+ * DIAG:SRC:PHASE? re-reading what is in effect. The file's own
  * constraint applies: no free-form reason string (device-dependent error
  * info is off -- see push_hw_error), so the code plus the readback is the
  * contract. A successful set replies "phase,ratio" so a one-shot command
@@ -2805,7 +2805,7 @@ g_csd_span_min, g_csd_span_max,
  * untouched whether or not this command was ever used.
  *
  * REVERT: delete these two callbacks and their two table rows. */
-static SCPI_FPTR_CMD scpi_result_t ups_phase_set(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_phase_set(scpi_t *context)
 {
     const char *why = "phase";
     uint32_t v;
@@ -2831,13 +2831,13 @@ static SCPI_FPTR_CMD scpi_result_t ups_phase_set(scpi_t *context)
     return SCPI_RES_OK;
 }
 
-/* Query: DIAG:UPSAMPLing:PHASE? -> "phase,ratio,mode".
+/* Query: DIAG:SRC:PHASE? -> "phase,ratio,mode".
  * phase is the EFFECTIVE slot: an unset (AUTO) phase is reported as ratio-1
  * -- the slot it actually latches, which is today's implicit decimation --
  * so the reply answers "what is being captured right now", not "what was
  * last typed". mode separates auto (0) from operator-set (1) without
  * changing the phase field's meaning. REVERT: delete with its row. */
-static SCPI_FPTR_CMD scpi_result_t ups_phase_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_phase_q(scpi_t *context)
 {
     const unsigned ratio = xua_csd_get_usb_ratio();
     unsigned ph = xua_csd_get_mic_phase();
@@ -2849,7 +2849,7 @@ static SCPI_FPTR_CMD scpi_result_t ups_phase_q(scpi_t *context)
     return SCPI_RES_OK;
 }
 
-/* 2026-11-12 probe rings (see csd_ups_block.c): the only bit-exact bench
+/* 2026-11-12 probe rings (see csd_src_block.c): the only bit-exact bench
  * capture at ratio>1 — the mic echo path is resampled by ALSA (1-in-3
  * real pairs + interpolation garbage). PROBE <0|1> arms+resets; POP? and
  * FEED? dump CSV chunks (offset,count<=512). REVERT with the rings. */
@@ -2876,7 +2876,7 @@ extern unsigned s_probe_blk_n;
 extern unsigned s_probe_c0pop;
 extern unsigned s_probe_reconfpop;
 extern unsigned s_probe_headc;
-/* dp144 REVERT: post-accept boundary witnesses (csd_ups_block.c) */
+/* dp144 REVERT: post-accept boundary witnesses (csd_src_block.c) */
 extern unsigned s_probe_bnd_feed[2], s_probe_bnd_pop[2];
 extern unsigned s_probe_bnd_wc0[2], s_probe_bnd_wc1[2];
 extern unsigned s_probe_bnd_head[2], s_probe_bnd_fa[2];
@@ -2896,12 +2896,12 @@ extern volatile unsigned s_snap_noowner;   /* dp114b REVERT */
 extern volatile unsigned s_probe_ring_pre_freeze_crc, s_probe_ring_pre_freeze_nz; /* dp117 */
 extern volatile unsigned s_witness_sp_slot, s_witness_sp_feed, s_witness_sp_snap; /* dp120 */
 extern volatile unsigned s_witness_stptr, s_witness_heapok, s_witness_fidx_cap, s_witness_winw0; /* dp122 */
-extern volatile unsigned ups_heap_fail, ups_heap_total, probe_heap_total; /* dp126 */
+extern volatile unsigned src_heap_fail, src_heap_total, probe_heap_total; /* dp126 */
 extern volatile unsigned s_snap_progress, s_snap_entry; /* dp129 */
 extern volatile unsigned s_snap_crc_capture, s_snap_crc_diag; /* dp130 */
 extern volatile unsigned s_wit_g[4], s_snap_accepts; /* dp135 */
-unsigned csd_ups_bypass_witness(void);
-unsigned csd_ups_enabled_witness(void);
+unsigned csd_src_bypass_witness(void);
+unsigned csd_src_enabled_witness(void);
 extern unsigned s_probe_wchk;
 extern unsigned s_probe_wchk_snap;
 extern unsigned s_probe_wchk_run;
@@ -2920,7 +2920,7 @@ extern unsigned csd_probe_feed_count(void);
 extern int      csd_probe_pop_at(unsigned i, int out[2]);
 extern int      csd_probe_feed_at(unsigned i, int out[2]);
 
-static SCPI_FPTR_CMD scpi_result_t ups_probe_set(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_probe_set(scpi_t *context)
 {
     uint32_t on = 0u;
     const char *why = NULL;
@@ -2933,8 +2933,8 @@ static SCPI_FPTR_CMD scpi_result_t ups_probe_set(scpi_t *context)
     return SCPI_RES_OK;
 }
 
-/* Shared chunked CSV dump: DIAG:UPSAMPLing:<POP|FEED>? <off>,<count> */
-static SCPI_FPTR_CMD scpi_result_t ups_probe_q(scpi_t *context,
+/* Shared chunked CSV dump: DIAG:SRC:<POP|FEED>? <off>,<count> */
+static SCPI_FPTR_CMD scpi_result_t src_probe_q(scpi_t *context,
                                                int is_pop)
 {
     uint32_t off = 0u, cnt = 0u;
@@ -2950,7 +2950,7 @@ static SCPI_FPTR_CMD scpi_result_t ups_probe_q(scpi_t *context,
     return SCPI_RES_OK;
 }
 
-static SCPI_FPTR_CMD scpi_result_t ups_base_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_base_q(scpi_t *context)
 {
     char buf[2400];   /* dp144/dp150/dp172: witness tail (122 fields) */
     /* dp112: EXACT count — 33 originals + body_crc + body_nz = 35.
@@ -2983,8 +2983,8 @@ static SCPI_FPTR_CMD scpi_result_t ups_base_q(scpi_t *context)
                                s_probe_ring_pre_freeze_crc, s_probe_ring_pre_freeze_nz,
                                s_witness_sp_slot, s_witness_sp_feed, s_witness_sp_snap,
                                s_witness_stptr, s_witness_heapok, s_witness_fidx_cap, s_witness_winw0,
-                               ups_heap_fail, ups_heap_total, probe_heap_total,
-                               csd_ups_bypass_witness(), csd_ups_enabled_witness(),
+                               src_heap_fail, src_heap_total, probe_heap_total,
+                               csd_src_bypass_witness(), csd_src_enabled_witness(),
                                s_snap_progress, s_snap_entry,
                                s_snap_crc_capture, s_snap_crc_diag,
                                s_wit_g[0], s_wit_g[1], s_wit_g[2], s_wit_g[3],
@@ -3028,13 +3028,13 @@ static SCPI_FPTR_CMD scpi_result_t ups_base_q(scpi_t *context)
     return SCPI_RES_OK;
 }
 
-static SCPI_FPTR_CMD scpi_result_t ups_pop_q(scpi_t *context)
-{ return ups_probe_q(context, 1); }
+static SCPI_FPTR_CMD scpi_result_t src_pop_q(scpi_t *context)
+{ return src_probe_q(context, 1); }
 
-static SCPI_FPTR_CMD scpi_result_t ups_qpop_q(scpi_t *context)
-{ return ups_probe_q(context, 2); }
+static SCPI_FPTR_CMD scpi_result_t src_qpop_q(scpi_t *context)
+{ return src_probe_q(context, 2); }
 
-static SCPI_FPTR_CMD scpi_result_t ups_state_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_state_q(scpi_t *context)
 {
     uint32_t off = 0u, cnt = 0u;
     const char *why = NULL;
@@ -3058,7 +3058,7 @@ static SCPI_FPTR_CMD scpi_result_t ups_state_q(scpi_t *context)
     return SCPI_RES_OK;
 }
 
-static SCPI_FPTR_CMD scpi_result_t ups_ev_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_ev_q(scpi_t *context)
 {
     uint32_t off = 0u, cnt = 0u;
     const char *why = NULL;
@@ -3077,12 +3077,101 @@ static SCPI_FPTR_CMD scpi_result_t ups_ev_q(scpi_t *context)
     if (o > 0) SCPI_ResultCharacters(context, csd_probe_dump_buf(), (int)o);
     return SCPI_RES_OK;
 }
-static SCPI_FPTR_CMD scpi_result_t ups_feed_q(scpi_t *context)
-{ return ups_probe_q(context, 0); }
+static SCPI_FPTR_CMD scpi_result_t src_feed_q(scpi_t *context)
+{ return src_probe_q(context, 0); }
+
+/* ---- codec register-write log (2026-11-29) ------------------------------
+ * WHY: the ES9219Q I2C readback is dead on this board (every register reads
+ * 0x00), so "the codec was told X" is only observable at the write. Diff two
+ * configurations that sound different by diffing their write streams.
+ * LOG? <start>,<count> -> "n;reg:val,reg:val,..." where n is the total count
+ * and reg has 0x10000 set for a PLL/SYNC-device write. */
+/* EMIT COUNTERS (2026-11-30) -- see xua_audiohub.xc. DEBUG:SRC:EMIT <0|1>
+ * gates them (they cost nothing while off); DEBUG:SRC:EMIT? returns
+ * "n,nonzero_L,nonzero_R,last_L,last_R" and clears the set. */
+extern unsigned g_csd_emit_ctr_on, g_csd_emit_n, g_csd_emit_l0_nz,
+                g_csd_emit_l1_nz, g_csd_emit_l0_last, g_csd_emit_l1_last;
+static SCPI_FPTR_CMD scpi_result_t src_emit_set(scpi_t *context)
+{
+    uint32_t v = 0u;
+    if (!SCPI_ParamUInt32(context, &v, true)) return SCPI_RES_ERR;
+    g_csd_emit_ctr_on = v ? 1u : 0u;
+    if (v) { g_csd_emit_n = 0u; g_csd_emit_l0_nz = 0u; g_csd_emit_l1_nz = 0u;
+             g_csd_emit_l0_last = 0u; g_csd_emit_l1_last = 0u; }
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t src_emit_q(scpi_t *context)
+{
+    char b[128];
+    int n = snprintf(b, sizeof b, "%u,%u,%u,%u,%u",
+                     g_csd_emit_n, g_csd_emit_l0_nz, g_csd_emit_l1_nz,
+                     g_csd_emit_l0_last, g_csd_emit_l1_last);
+    if (n > 0) SCPI_ResultCharacters(context, b, n);
+    return SCPI_RES_OK;
+}
+
+/* H1/H3 bench instruments (2026-11-30). CFGLOG?: every pass through the
+ * audiohub divide block as "cur,fabric,divide,numBits,mClk" -- a SECOND pass
+ * dividing by the HOST rate is the standing hypothesis for the silent armed
+ * state. EST?: running stats of the FINAL word the DAC-L pin is fed. */
+extern unsigned g_csd_cfglog_n;
+extern unsigned g_csd_cfglog[];
+extern long long g_csd_est_sum;
+extern unsigned g_csd_est_min, g_csd_est_max, g_csd_est_n, g_csd_est_zero_n;
+static SCPI_FPTR_CMD scpi_result_t src_cfglog_q(scpi_t *context)
+{
+    char b[512];
+    int o = snprintf(b, sizeof b, "%u;", g_csd_cfglog_n);
+    for (unsigned k = 0u; k < g_csd_cfglog_n && o > 0 && o < (int)sizeof b - 48; k++) {
+        const unsigned *e = &g_csd_cfglog[k * 5u];
+        int w = snprintf(b + o, sizeof b - (unsigned)o, "%s%u,%u,%u,%u,%u",
+                         k ? ";" : "", e[0], e[1], e[2], e[3], e[4]);
+        if (w > 0) o += w;
+    }
+    if (o > 0) SCPI_ResultCharacters(context, b, o);
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t src_est_q(scpi_t *context)
+{
+    char b[96];
+    int n = snprintf(b, sizeof b, "%u,%lld,%u,%u,%u",
+                     g_csd_est_n, g_csd_est_sum, g_csd_est_min, g_csd_est_max,
+                     g_csd_est_zero_n);
+    if (n > 0) SCPI_ResultCharacters(context, b, n);
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t dac_log_clear(scpi_t *context)
+{
+    (void)context;
+    csd_diag_reglog_clear();
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t dac_log_q(scpi_t *context)
+{
+    uint32_t start = 0u, cnt = 32u;
+    if (!SCPI_ParamUInt32(context, &start, true)) return SCPI_RES_ERR;
+    if (SCPI_ParamUInt32(context, &cnt, true)) { /* optional none */ }
+    if (cnt > 64u) cnt = 64u;
+    char b[1024];
+    int o = 0;
+    unsigned total = csd_diag_reglog_get(start, NULL, NULL);
+    o = snprintf(b, sizeof b, "%u;", total);
+    for (uint32_t k = 0u; k < cnt && o > 0 && o < (int)sizeof(b) - 24; k++) {
+        unsigned r = 0u, v = 0u;
+        (void)csd_diag_reglog_get(start + k, &r, &v);
+        int w = snprintf(b + o, sizeof b - (unsigned)o, "%s0x%x:0x%x",
+                         k ? "," : "", r, v);
+        if (w > 0) o += w;
+    }
+    SCPI_ResultCharacters(context, b, o);
+    return SCPI_RES_OK;
+}
 
 /* 11.11.36 mirror-select (REVERT with the tap): cold path only. */
-extern unsigned g_csd_ups_echo_mode;
-static SCPI_FPTR_CMD scpi_result_t ups_echo_set(scpi_t *context)
+extern unsigned g_csd_src_echo_mode;
+static SCPI_FPTR_CMD scpi_result_t src_echo_set(scpi_t *context)
 {
     uint32_t mode = 0u;
     const char *why = NULL;
@@ -3091,11 +3180,11 @@ static SCPI_FPTR_CMD scpi_result_t ups_echo_set(scpi_t *context)
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    g_csd_ups_echo_mode = mode;
+    g_csd_src_echo_mode = mode;
     return SCPI_RES_OK;
 }
 
-static SCPI_FPTR_CMD scpi_result_t ups_set(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_set(scpi_t *context)
 {
     uint32_t enable = 0u;
     const char *why = NULL;                 /* gen_u32's reason string */
@@ -3106,18 +3195,18 @@ static SCPI_FPTR_CMD scpi_result_t ups_set(scpi_t *context)
     }
     unsigned ap = 0u, sf = 0u, rf = 0u;
 #if defined(CSD_RELEASE) && CSD_RELEASE
-    /* RELEASE image: the resampler is pinned disarmed (csd_ups_block.c pins
+    /* RELEASE image: the resampler is pinned disarmed (csd_src_block.c pins
      * want/enabled/active/armed to 0), so the command is ACCEPTED and
      * answered with the true state -- which stays "off" -- and touches
      * neither the codec, the journal nor the engine. A release board cannot
      * be armed into the DSP path; nothing else about the engine is stubbed. */
     (void)enable; (void)ap; (void)sf; (void)rf;
-    ups_reply(context);
+    src_reply(context);
     return SCPI_RES_OK;
 #endif
     /* persist=1: an operator command is the only thing that journals the
      * setting. A rate-change re-grant goes through the codec path with 0. */
-    if (!csd_diag_ups_set(enable, 1u, &ap, &sf, &rf)) {
+    if (!csd_diag_src_set(enable, 1u, &ap, &sf, &rf)) {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_OK;
     }
@@ -3127,18 +3216,18 @@ static SCPI_FPTR_CMD scpi_result_t ups_set(scpi_t *context)
      * the journal is the authority and the next stream start re-reads it. */
     /* Intent is the operator's, not the codec's: set it from the command so
      * the next stream start can force the rate and the grant can then land. */
-    csd_ups_set_want(enable);
-    csd_ups_set_enabled(ap);
-    ups_reply(context);
+    csd_src_set_want(enable);
+    csd_src_set_enabled(ap);
+    src_reply(context);
     return SCPI_RES_OK;
 }
 
 /* REVERT(dp183): runtime attribution probe — mask setter/query. bit0 skips
- * the two csd_ups_slot pop calls in the audiohub wire loop; bit1 skips the
+ * the two csd_src_slot pop calls in the audiohub wire loop; bit1 skips the
  * top-of-loop wire floor. Also echoes the (persistent, global) upsampler
- * ECHO mode because DIAG:UPSAMPLing:ECHO has no query handler. */
+ * ECHO mode because DIAG:SRC:ECHO has no query handler. */
 unsigned g_csd_probe_mask = 0u;
-extern unsigned g_csd_ups_echo_mode;
+extern unsigned g_csd_src_echo_mode;
 static SCPI_FPTR_CMD scpi_result_t dbg_probe_set(scpi_t *context)
 {
     int32_t v;
@@ -3150,7 +3239,7 @@ static SCPI_FPTR_CMD scpi_result_t dbg_probe_q(scpi_t *context)
 {
     char b[32];
     int n = snprintf(b, sizeof b, "%u,%u", g_csd_probe_mask,
-                     g_csd_ups_echo_mode);
+                     g_csd_src_echo_mode);
     if (n < 0) n = 0;
     if (n >= (int)sizeof(b)) n = (int)sizeof(b) - 1;
     SCPI_ResultCharacters(context, b, n);
@@ -3205,7 +3294,7 @@ static SCPI_FPTR_CMD scpi_result_t dbg_seg_clear(scpi_t *context)
 
 /* REVERT(dp177): dedicated pacer probe — unambiguous named readout of the
  * live claim/floor pacing state (positional INFO tail proved error-prone). */
-static SCPI_FPTR_CMD scpi_result_t ups_pace_q(scpi_t *context)
+static SCPI_FPTR_CMD scpi_result_t src_pace_q(scpi_t *context)
 
 {
     extern unsigned g_csd_f_wnext, g_csd_f_now2, g_csd_f_wt, g_csd_f_add_n;
@@ -3221,12 +3310,12 @@ static SCPI_FPTR_CMD scpi_result_t ups_pace_q(scpi_t *context)
                     g_csd_wire_tile;   /* REVERT(dp196) */
     extern unsigned g_csd_p_err, g_csd_p_dwl, g_csd_p_ptkxi; /* REVERT(dp198) */
     extern unsigned g_csd_p_tdl, g_csd_p_pndl;               /* REVERT(dp198) */
-    /* REVERT(dp201): producer-pass attribution (csd_ups_block.c,
+    /* REVERT(dp201): producer-pass attribution (csd_src_block.c,
      * csd_ps_ring.c; PROBE bit4 gated accumulators, fixed-window deltas). */
     extern unsigned g_csd_p_halt, g_csd_p_halt_n, g_csd_p_ifed, g_csd_p_ifed_n;
     extern unsigned g_csd_p_snap, g_csd_p_snap_n, g_csd_p_claim, g_csd_p_claim_n;
     extern unsigned g_csd_p_pop2, g_csd_p_passn, g_csd_p_ubm, g_csd_p_ubmn;
-    /* REVERT(dp201): tile[1] EQ task freeze attribution (csd_ups_block.c). */
+    /* REVERT(dp201): tile[1] EQ task freeze attribution (csd_src_block.c). */
     extern unsigned g_csd_eq_stage, g_csd_eq_stage_t;
     extern unsigned g_csd_eq_claim_rounds, g_csd_eq_claim_exit;
     extern unsigned g_csd_live_pop_in_commit, g_csd_live_snap_freeze;
@@ -3261,6 +3350,44 @@ static SCPI_FPTR_CMD scpi_result_t ups_pace_q(scpi_t *context)
     SCPI_ResultCharacters(context, buf, n);
     return SCPI_RES_OK;
 }
+
+/* ---- SCPI v2 front end (csd_scpi_v2.c) ----------------------------------
+ * New product tree: SYS / DAC / ADC / SRC / EQ / MIX / AMP / FGEN, plus the
+ * DIAG (hardware) and DEBUG (instrumentation) split. Every callback below is
+ * defined in csd_scpi_v2.c and delegates to an existing API -- names change,
+ * behaviour does not. */
+SCPI_FPTR_CMD csd_v2_src_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_ratio_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_wirer_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_lat_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_def(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_len_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_len_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_delay_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mute_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mute_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mute_toggle(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_filt_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_filt_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_aux_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_aux_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_vol_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_vol_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_amp_state_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_amp_save_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_amp_save_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mix_usb_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mix_fgen_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_i2c_read(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_i2c_write(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_adc_reg_read(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_adc_reg_write(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_adc_state_q(scpi_t *c);
 
 static const scpi_command_t csd_commands[] = {
     /* IEEE 488.2 mandated subset */
@@ -3351,37 +3478,45 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "POWER:TIMEout",           .callback = power_timeout_set },
     { .pattern = "POWER:TIMEout?",          .callback = power_timeout_q   },
     /* One control for XMOS upsampling and the DAC's FIR bypass together.
-     * Reply is "xmos_en,applied,frame_hz,codec_refusals,ups_refusals". */
-    { .pattern = "DIAG:UPSAMPLing:STATe",   .callback = ups_set           },
-    { .pattern = "DIAG:UPSAMPLing:ECHO",    .callback = ups_echo_set      },
-    { .pattern = "DIAG:UPSAMPLing:PROBE",   .callback = ups_probe_set     },
+     * Reply is "xmos_en,applied,frame_hz,codec_refusals,src_refusals". */
+    { .pattern = "DIAG:SRC:STATe",   .callback = src_set           },
+    { .pattern = "DIAG:SRC:ECHO",    .callback = src_echo_set      },
+    { .pattern = "DEBUG:SRC:EMIT",   .callback = src_emit_set      },
+    { .pattern = "DEBUG:SRC:CFGLOG?", .callback = src_cfglog_q     },
+    { .pattern = "DEBUG:SRC:EST?",   .callback = src_est_q         },
+    { .pattern = "DEBUG:SRC:EMIT?",  .callback = src_emit_q        },
+    { .pattern = "DEBUG:DAC:LOG:CLEAR", .callback = dac_log_clear    },
+    { .pattern = "DEBUG:DAC:LOG?",   .callback = dac_log_q          },
+    { .pattern = "DIAG:SRC:PROBE",   .callback = src_probe_set     },
 
 
-    { .pattern = "DIAG:UPSAMPLing:PACE?",   .callback = ups_pace_q        },
+    { .pattern = "DIAG:SRC:PACE?",   .callback = src_pace_q        },
     /* REVERT(dp183): attribution probe (see handlers above). */
     { .pattern = "DEBUG:CSD:PROBE?",        .callback = dbg_probe_q       },
     { .pattern = "DEBUG:CSD:PROBE",         .callback = dbg_probe_set     },
     /* REVERT(dp185): segment timing readout (audiohub g_csd_seg). */
     { .pattern = "DEBUG:CSD:SEG?",          .callback = dbg_seg_q         },
     { .pattern = "DEBUG:CSD:SEG:CLEAR",     .callback = dbg_seg_clear     },
-    { .pattern = "DIAG:UPSAMPLing:BASE?",   .callback = ups_base_q        },
-    { .pattern = "DIAG:UPSAMPLing:POP?",    .callback = ups_pop_q         },
-    { .pattern = "DIAG:UPSAMPLing:QPOP?",   .callback = ups_qpop_q        },
-    { .pattern = "DIAG:UPSAMPLing:FEED?",   .callback = ups_feed_q        },
-    { .pattern = "DIAG:UPSAMPLing:EV?",     .callback = ups_ev_q          },
-    { .pattern = "DIAG:UPSAMPLing:STATE?",  .callback = ups_state_q       },
-    { .pattern = "DIAG:UPSAMPLing:STATe?",  .callback = ups_q             },
-    /* Read-only truth table (see ups_info_q): armed/enabled/want/rates/ratio
+    { .pattern = "DIAG:SRC:BASE?",   .callback = src_base_q        },
+    { .pattern = "DIAG:SRC:POP?",    .callback = src_pop_q         },
+    { .pattern = "DIAG:SRC:QPOP?",   .callback = src_qpop_q        },
+    { .pattern = "DIAG:SRC:FEED?",   .callback = src_feed_q        },
+    { .pattern = "DIAG:SRC:EV?",     .callback = src_ev_q          },
+    /* SCPI v2: the snapshot dump moved to DEBUG:SRC:SNAP?, because "STATE?"
+     * collided case-insensitively with "STATe?" and made the state query
+     * unreachable (measured: STATe? answered empty). */
+    { .pattern = "DIAG:SRC:STATe?",  .callback = src_q             },
+    /* Read-only truth table (see src_info_q): armed/enabled/want/rates/ratio
      * plus the pop side of the ring. New 2026-11-09; REVERT: delete this row. */
-    { .pattern = "DIAG:UPSAMPLing:INFO?",   .callback = ups_info_q        },
-    /* Host clock-request history (see ups_clk_q). REVERT: delete this row. */
-    { .pattern = "DIAG:UPSAMPLing:CLK?",    .callback = ups_clk_q         },
-    { .pattern = "DIAG:UPSAMPLing:DIVider?", .callback = ups_div_q        },
+    { .pattern = "DIAG:SRC:INFO?",   .callback = src_info_q        },
+    /* Host clock-request history (see src_clk_q). REVERT: delete this row. */
+    { .pattern = "DIAG:SRC:CLK?",    .callback = src_clk_q         },
+    { .pattern = "DIAG:SRC:DIVider?", .callback = src_div_q        },
     /* Mic decimation phase (owner request 2026-11-09): set 0..ratio-1, read
      * effective phase + ratio + auto/operator mode. MIDI carries the same
-     * text as SysEx -- see ups_phase_set. REVERT: delete these two rows. */
-    { .pattern = "DIAG:UPSAMPLing:PHASE",   .callback = ups_phase_set     },
-    { .pattern = "DIAG:UPSAMPLing:PHASE?",  .callback = ups_phase_q       },
+     * text as SysEx -- see src_phase_set. REVERT: delete these two rows. */
+    { .pattern = "DIAG:SRC:PHASE",   .callback = src_phase_set     },
+    { .pattern = "DIAG:SRC:PHASE?",  .callback = src_phase_q       },
     { .pattern = "VOLume:TRIM:LOAD",        .callback = vol_trim_load     },
     { .pattern = "VOLume:TRIM:SAVe",        .callback = vol_trim_save     },
     { .pattern = "VOLume:TRIM:RESET",       .callback = vol_trim_reset    },
@@ -3405,6 +3540,101 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "DEBUG:GENerator:VOLume?",  .callback = gen_volume_q },
     { .pattern = "DEBUG:GENerator:DOPpRObe?",.callback = gen_dop_probe_q },
     { .pattern = "DEBUG:GENerator:STATe:REJect?", .callback = gen_reject_q },
+#endif
+
+    /* ================= SCPI v2 product tree ================= */
+    { .pattern = "SYStem:FIRMware?",        .callback = q_idn },
+    { .pattern = "SYStem:PERSist:SAVe",     .callback = persist_save },
+
+    { .pattern = "DAC:MUTe",                .callback = csd_v2_mute_set },
+    { .pattern = "DAC:MUTe?",               .callback = csd_v2_mute_q },
+    { .pattern = "DAC:MUTe:TOGgle",         .callback = csd_v2_mute_toggle },
+    { .pattern = "DAC:FILTer",              .callback = csd_v2_filt_set },
+    { .pattern = "DAC:FILTer?",             .callback = csd_v2_filt_q },
+    { .pattern = "DAC:AUX:BYPas",           .callback = csd_v2_aux_set },
+    { .pattern = "DAC:AUX:BYPas?",          .callback = csd_v2_aux_q },
+    { .pattern = "DAC:VOLume:LEVel",        .callback = csd_v2_vol_set },
+    { .pattern = "DAC:VOLume:LEVel?",       .callback = csd_v2_vol_q },
+    { .pattern = "DAC:VOLume:OFFSet:LEFT",  .callback = vol_trim_left },
+    { .pattern = "DAC:VOLume:OFFSet:RIGHT", .callback = vol_trim_right },
+    { .pattern = "DAC:VOLume:OFFSet?",      .callback = vol_trim_q },
+
+    { .pattern = "ADC:STATe?",              .callback = csd_v2_adc_state_q },
+
+    { .pattern = "SRC:STATe",               .callback = csd_v2_src_set },
+    { .pattern = "SRC:STATe?",              .callback = csd_v2_src_q },
+    { .pattern = "SRC:RATio?",              .callback = csd_v2_src_ratio_q },
+    { .pattern = "SRC:WIRERate?",           .callback = csd_v2_src_wirer_q },
+    { .pattern = "SRC:LATency?",            .callback = csd_v2_src_lat_q },
+    { .pattern = "SRC:KERnel",              .callback = csd_v2_src_kern_set },
+    { .pattern = "SRC:KERnel?",             .callback = csd_v2_src_kern_q },
+    { .pattern = "SRC:KERnel:FORMat?",      .callback = coef_format_q },
+    { .pattern = "SRC:KERnel:DEFault",      .callback = csd_v2_src_kern_def },
+
+    { .pattern = "EQ:STATe",                .callback = csd_v2_eq_set },
+    { .pattern = "EQ:STATe?",               .callback = csd_v2_eq_q },
+    { .pattern = "EQ:LENgth",               .callback = csd_v2_eq_len_set },
+    { .pattern = "EQ:LENgth?",              .callback = csd_v2_eq_len_q },
+    { .pattern = "EQ:DELay?",               .callback = csd_v2_eq_delay_q },
+    { .pattern = "EQ:KERnel",               .callback = coef_set },
+    { .pattern = "EQ:KERnel?",              .callback = coef_q },
+    { .pattern = "EQ:KERnel:FORMat?",       .callback = coef_format_q },
+    { .pattern = "EQ:KERnel:DEFault",       .callback = coef_default },
+
+    { .pattern = "MIX:GAIN:USB",            .callback = mixer_gain_host },
+    { .pattern = "MIX:GAIN:USB?",           .callback = csd_v2_mix_usb_q },
+    { .pattern = "MIX:GAIN:FGEN",           .callback = mixer_gain_gen },
+    { .pattern = "MIX:GAIN:FGEN?",          .callback = csd_v2_mix_fgen_q },
+    { .pattern = "MIX:GAIN?",               .callback = mixer_gain_q },
+
+    { .pattern = "AMP:POWer:STATe?",        .callback = csd_v2_amp_state_q },
+    { .pattern = "AMP:POWer:TIMeout",       .callback = power_timeout_set },
+    { .pattern = "AMP:POWer:TIMeout?",      .callback = power_timeout_q },
+    { .pattern = "AMP:POWer:SAVe",          .callback = csd_v2_amp_save_set },
+    { .pattern = "AMP:POWer:SAVe?",         .callback = csd_v2_amp_save_q },
+
+    { .pattern = "FGEN:SINe",               .callback = gen_sine },
+    { .pattern = "FGEN:SQUare",             .callback = gen_square },
+    { .pattern = "FGEN:SWEep",              .callback = gen_sweep },
+    { .pattern = "FGEN:TONEs",              .callback = gen_tones },
+    { .pattern = "FGEN:NOISe",              .callback = gen_noise },
+    { .pattern = "FGEN:DC",                 .callback = gen_dc },
+    { .pattern = "FGEN:STATe",              .callback = gen_off },
+    { .pattern = "FGEN:STATe?",             .callback = gen_state_q },
+    { .pattern = "FGEN:OFF",                .callback = gen_off },
+#ifndef SPECIALTYCIRCUITS_RELEASE
+    { .pattern = "DIAG:I2C:READ?",          .callback = csd_v2_i2c_read },
+    { .pattern = "DIAG:I2C:WRITe",          .callback = csd_v2_i2c_write },
+    { .pattern = "DIAG:DAC:REGister:READ?", .callback = reg_read_q },
+    { .pattern = "DIAG:DAC:REGister:WRITe", .callback = reg_write },
+    { .pattern = "DIAG:ADC:REGister:READ?", .callback = csd_v2_adc_reg_read },
+    { .pattern = "DIAG:ADC:REGister:WRITe", .callback = csd_v2_adc_reg_write },
+    { .pattern = "DEBUG:REPly?",            .callback = reply_stats_q },
+    { .pattern = "DEBUG:DSP:WITness:CLEAR", .callback = dsp_clear },
+    { .pattern = "DEBUG:SEG?",              .callback = dbg_seg_q },
+    { .pattern = "DEBUG:SEG:CLEAR",         .callback = dbg_seg_clear },
+    { .pattern = "DEBUG:SRC:INFO?",         .callback = src_info_q },
+    { .pattern = "DEBUG:SRC:BASE?",         .callback = src_base_q },
+    { .pattern = "DEBUG:SRC:PACE?",         .callback = src_pace_q },
+    { .pattern = "DEBUG:SRC:CLK?",          .callback = src_clk_q },
+    { .pattern = "DEBUG:SRC:DIVider?",      .callback = src_div_q },
+    { .pattern = "DEBUG:SRC:POP?",          .callback = src_pop_q },
+    { .pattern = "DEBUG:SRC:FEED?",         .callback = src_feed_q },
+    { .pattern = "DEBUG:SRC:EV?",           .callback = src_ev_q },
+    { .pattern = "DEBUG:SRC:SNAP?",         .callback = src_state_q },
+    { .pattern = "DEBUG:SRC:PROBe",         .callback = src_probe_set },
+    { .pattern = "DEBUG:SRC:PHASe",         .callback = src_phase_set },
+    { .pattern = "DEBUG:SRC:PHASe?",        .callback = src_phase_q },
+    { .pattern = "DEBUG:MIX:FRAMes?",       .callback = mixer_frames_q },
+    { .pattern = "DEBUG:MIX:BUSY?",         .callback = mixer_busy_q },
+    { .pattern = "DEBUG:MIX:TAIL?",         .callback = mixer_tail_q },
+    { .pattern = "DEBUG:MIX:HWCfg?",        .callback = mixer_hwcfg_q },
+    { .pattern = "DEBUG:MIX:DACPeak?",      .callback = mixer_dacpeak_q },
+    { .pattern = "DEBUG:MIX:DACPeak:CLEAR", .callback = mixer_dacpeak_clear },
+    { .pattern = "DEBUG:I2S?",              .callback = diag_i2s_q },
+    { .pattern = "DEBUG:I2S:CLEAR",         .callback = diag_i2s_clear },
+    { .pattern = "DEBUG:GEN:COUNts?",       .callback = gen_counts_q },
+    { .pattern = "DEBUG:VOL:MAILbox?",      .callback = gen_volume_q },
 #endif
 
     SCPI_CMD_LIST_END

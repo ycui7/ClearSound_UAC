@@ -11,7 +11,7 @@
 #if PCM_DSP_EN
 
 #include "csd_dsp.h"
-#include "csd_ups_block.h"     /* resampler client of the same block engine */
+#include "csd_src_block.h"     /* resampler client of the same block engine */
 #ifdef CSD_GEN_EN
 /* Interface only. csd_gen_core.h -- which carries the ~20 KB generated tables
  * as file-scope statics -- is included by exactly one translation unit,
@@ -58,6 +58,17 @@ void csd_dsp_bq_frame(unsigned s[2]);
 static void csd_dsp_apply_pending_preset(void);
 
 #define CSD_DSP_PRESET_FIR 2u    // presets >= this apply the bass shelf
+
+/* SCPI v2: the band gets its own enable so EQ:STATe is independent of the
+ * legacy preset (which meant bypass / delay / filter in one number). Default
+ * ON keeps every existing behaviour; only an explicit EQ:STATe 0 clears it. */
+/* Plain unsigned, not volatile: XC rejects volatile on a non-pointer scalar
+ * ("can only specify volatile on unsafe pointer target type"). A single-word
+ * store is atomic on XMOS and the audio thread reads it once per frame, so the
+ * gate needs no further synchronisation. */
+static unsigned s_eq_en = 1u;
+void csd_dsp_set_eq_en(unsigned en) { s_eq_en = en ? 1u : 0u; }
+unsigned csd_dsp_get_eq_en(void)    { return s_eq_en; }
 
 /* Engine selection. Default = vendor biquad (VPU asm, O(1) per sample, no
  * burst -> safe on the audiohub thread). CSD_DSP_ENGINE_FD=1 restores the
@@ -112,9 +123,9 @@ unsigned g_csd_ubm_calls;
 /* Armed-mic feed mailbox (2026-11-11, F-B). DEFINED HERE on purpose: these
  * sit with the audiohub hot loop's own data -- the UBM feed reads them every
  * wire frame and 11.11.7 measured that even one cross-file call per frame
- * (csd_ups_mic_owner) blows the 384 kHz budget. Producers (csd_ups_block.c,
+ * (csd_src_mic_owner) blows the 384 kHz budget. Producers (csd_src_block.c,
  * SAME core as this loop): the cold push helper writes the gate, the tap
- * commit in csd_ups_slot publishes the pair. Same-core sequential access;
+ * commit in csd_src_slot publishes the pair. Same-core sequential access;
  * plain (not volatile) XC globals like g_csd_ubm_calls -- each side touches
  * them once per function call, so every access is a fresh load/store at a
  * call boundary.
@@ -123,7 +134,7 @@ unsigned csd_feed_owner = 0u;
 int      csd_feed_w0    = 0;
 int      csd_feed_w1    = 0;
 /* EXPERIMENT 11.11.34 dual echo (REVERT with the tap): the pop-word pair
- * committed by the tap (csd_ups_block.c) — the second stream the mic
+ * committed by the tap (csd_src_block.c) — the second stream the mic
  * carries. The mirror time-multiplexes: even mic frames = feed-IN pair
  * (engine input), odd mic frames = latest committed pop pair (engine
  * output). One stream, both seams, same host cadence — the comparator
@@ -133,18 +144,18 @@ int      csd_pop_w1     = 0;
 unsigned csd_pop_seq    = 0u;   /* 11.11.40 freshness: bumped per commit */
 /* 11.11.36: parity multiplexing assumed audio()-call == mic-frame rate —
  * true at ratio 1, unknowable at ratio > 1. The mirror now publishes ONE
- * pair per mic frame, selected at runtime by DIAG:UPSAMPLing:ECHO:
+ * pair per mic frame, selected at runtime by DIAG:SRC:ECHO:
  * 0 = pop pair (engine output), 1 = feed pair (engine input, published
  * from audio() entry this build). Two passes of the same deterministic
  * schedule: pass 1 proves the engine input IS the schedule, pass 2
  * scores the pop stream against the oracle fed by the schedule. */
-unsigned g_csd_ups_echo_mode = 0u;
-unsigned g_csd_ups_mirror_seq = 0xFFFFFFFFu;  /* last pop seq the mirror saw */
+unsigned g_csd_src_echo_mode = 0u;
+unsigned g_csd_src_mirror_seq = 0xFFFFFFFFu;  /* last pop seq the mirror saw */
 /* REVERT(bp21): ECHO-0 mirror stride-jitter witnesses. The mirror used to
  * gate on a pop seqlock and re-emit the previous pair whenever the seq had
  * not moved, which made the emitted wire stride alternate (d = j - R*i in
  * 15/14-frame runs, net zero) and cost ~6% coverage at 192k. The pop side
- * (csd_ups_block.c, single writer, same core) now publishes ONE pair per
+ * (csd_src_block.c, single writer, same core) now publishes ONE pair per
  * host frame at a fixed slot phase, and the mirror copies it every frame
  * (zero-order hold when no new pair landed). One decision, one place: the
  * selection lives with the pop counter, not with the reader's timing.
@@ -246,7 +257,7 @@ extern unsigned s_feedcalls_audio;
 extern unsigned g_csd_probe_mask;   /* REVERT(dp199): attribution mask for
                                      * hot-path diagnostic gates (defined in
                                      * xua_audiohub.xc; same cross-TU read
-                                     * idiom as g_csd_ups_echo_mode's
+                                     * idiom as g_csd_src_echo_mode's
                                      * setters accept from the SCPI task). */
 
 static void csd_ubm_note(unsigned idx, unsigned a, unsigned b)
@@ -265,6 +276,12 @@ static void csd_dsp_restart(void)
      * now belongs to the EQ task core, so the request goes through the
      * cfg seq and the task executes config/clear itself (see the relocation
      * block above). */
+    /* SCPI v2: EQ:STATe no longer gates ENGAGEMENT. Measured 2026-11-29: with the
+     * band disengaged the first stream after boot is SILENT (SRC armed), while
+     * every later stream is clean -- the task pipeline is never primed. EQ off
+     * is now expressed as the unity kernel (csd_dsp_bq_coef_restore), so the
+     * audio path is always the engaged one that works, and a user kernel is
+     * never silently active while the query says off. */
     csd_eq_cfg_post(csd_dsp.preset >= CSD_DSP_PRESET_FIR && csd_dsp.rateIdx >= 0,
                     csd_dsp.rateIdx >= 0 ? (unsigned)csd_dsp.rateIdx : 0u);
 }
@@ -364,10 +381,54 @@ void csd_dsp_frame(unsigned *s)
      * preset and the stream format (DSD/DoP bypass). The resampler is a
      * second client: it takes the pair AFTER the DSP has filtered it, at
      * host-pair cadence; when it is active its wire words replace the
-     * host-rate words at the I2S pop (csd_ups_slot). csd_ups_feed is a
+     * host-rate words at the I2S pop (csd_src_slot). csd_src_feed is a
      * one-load no-op while the resampler client is off, so an unarmed stream
      * pays nothing for the second client existing. DoP/DSD voting ran
      * already, above, on the host-rate frame. */
+
+    /* AUTO-ON (owner directive 2026-11-29): the product must resample with NO
+     * operator configuration -- nothing on the host sets the EQ or the
+     * upsampler. Timing is the whole trick: arming at idle, or at stream
+     * start, leaves the FIRST stream silent (measured: engine running,
+     * armed=1, zeros on the wire); the same arm issued after the stream has
+     * produced frames works, and every later stream works. So arm once, here,
+     * ~8192 frames (~0.17 s at 48k, ~0.04 s at 192k) into each new stream. */
+/* DISABLED (2026-11-29) with the measurements that condemn it as written:
+ * arming mid-stream calls csd_src_set_want()/csd_src_set_enabled(), both of
+ * which are CONTROL-PLANE reconfigurations (FD bank reload + codec grant
+ * write) landing inside a live bit-timed stream. Measured on ededddcf: first
+ * stream peak 8003 Hz at 3.3 dB margin (stream trashed), later streams 29.7 dB
+ * (codec re-oversampling), versus 40+ dB when the box is configured before
+ * playback. A correct AUTO must prepare ALL state at idle and let the pop side
+ * take over on a 128-frame boundary -- not write config inside the stream.
+ * Do not re-enable without that redesign. */
+#ifndef CSD_SRC_AUTO_ARM_LIVE
+#define CSD_SRC_AUTO_ARM_LIVE 0u
+#endif
+#if CSD_SRC_AUTO_ENABLE && CSD_SRC_AUTO_ARM_LIVE
+    {
+        static unsigned auto_hz = 0u, auto_n = 0u, auto_done = 0u;
+        const unsigned hz = (csd_dsp.rateIdx >= 0)
+                            ? csd_dsp_rates[csd_dsp.rateIdx].rate : 0u;
+        if (hz != auto_hz) { auto_hz = hz; auto_n = 0u; auto_done = 0u; }
+        if (hz != 0u && !auto_done && !csd_dsp.dsd && !csd_dsp.dop) {
+            if (auto_n < 8192u) {
+                auto_n++;
+            } else if (!csd_src_get_want() && csd_src_expected_out_hz(hz) != 0u) {
+                csd_src_set_want(1u);
+                /* Arming is only half of it: `enabled` is the codec GRANT (its
+                 * own oversampling FIR bypassed). Auto runs measured
+                 * enabled=0 -> the codec oversamples the already-384k wire
+                 * again, which is exactly the ~29 dB margin seen at every rate
+                 * including native 384k, versus 40+ dB when enabled=1. */
+                csd_src_set_enabled(1u);
+                auto_done = 1u;
+            } else {
+                auto_done = 1u;      /* already armed by the host, or no family */
+            }
+        }
+    }
+#endif
 
     unsigned n = csd_dsp.n;
     unsigned eq_pushed = 0u;   /* 1 = frame handed to the EQ task (it feeds) */
@@ -375,10 +436,10 @@ void csd_dsp_frame(unsigned *s)
      * ARMED must still reach the feed.
      * WHY (measured on diag twin 12be939c, armed 192k, DIAG:DSP:PRESet 0 —
      * the bench's standard stimulus config): this gate is the ONLY route into
-     * the EQ task, and the EQ task is the ONLY legal writer of csd_ups_feed
+     * the EQ task, and the EQ task is the ONLY legal writer of csd_src_feed
      * while armed (csd_dsp.xc feed guard below). With preset 0 the block is
      * skipped, eq_pushed stays 0, the audio-core feed is refused by
-     * `!csd_ups_armed()`, so csd_ups_feed was NEVER called: INFO? read
+     * `!csd_src_armed()`, so csd_src_feed was NEVER called: INFO? read
      * feed_enter=0, blocks=0, pops=0 and the wire carried the producer's
      * lead-gate hold word (zeros) for the whole stream. Every "the armed
      * engine emits nothing" verdict was taken in exactly this configuration.
@@ -417,6 +478,23 @@ void csd_dsp_frame(unsigned *s)
                 s[ch] = (unsigned)y;
             }
             csd_dsp.head = next_head(h, n);
+            /* REVERT(csd-armed-delay-feed 2026-11-28): the DELAY preset must
+             * reach the resampler too. The tail feed at the end of this
+             * function refuses while the resampler is armed (single-writer
+             * rule) and no other site enqueued for preset 1, so the armed
+             * engine starved: MEASURED live=False, blocks +0 at
+             * DIAG:DSP:PRESet 1 versus +4593 at presets 0 and 2 on the same
+             * image and stimulus. Feed the POST-delay pair through the same
+             * handoff preset 0 uses -- the band is not engaged below
+             * CSD_DSP_PRESET_FIR, so the handoff passes it through unmodified
+             * and the task feeds it, preserving DSP -> resampler order.
+             * COST: one condition when the delay preset runs and the
+             * resampler owns the frame; no-op otherwise.
+             * REVERT: delete this if block. */
+            if (csd_feed_owner) {
+                (void)csd_eq_handoff(s[0], s[1]);
+                eq_pushed = csd_eq_pushed;
+            }
         }
 #ifdef CSD_DSP_INLINE_EQ
         /* A/B control of the relocation measurement (see block above): the
@@ -443,7 +521,7 @@ void csd_dsp_frame(unsigned *s)
              * assignment below is unconditional and bypass stays byte-exact
              * by construction (identity values come back). */
             /* EXPERIMENT 11.11.36 feed-IN echo MOVED HERE from
-             * csd_ups_feed (11.11.29): the task publishes at its own
+             * csd_src_feed (11.11.29): the task publishes at its own
              * bursty pace, so the mic view of the engine input lost or
              * duplicated values arbitrarily. The UBM pair at THIS point
              * IS what the engine will receive on this mic frame, on the
@@ -472,13 +550,13 @@ void csd_dsp_frame(unsigned *s)
              * because the mirror that would carry them is skipped). The
              * two cross-file global stores sat on every transfer frame of
              * the wire thread for nothing. */
-            if (csd_feed_owner && g_csd_ups_echo_mode != 2u) {
+            if (csd_feed_owner && g_csd_src_echo_mode != 2u) {
                 csd_feed_w0 = (int)s[0];
                 csd_feed_w1 = (int)s[1];
             }
         }
     }                                            /* else: byte-exact bypass */
-#ifdef CSD_UPSAMPLE_EN
+#ifdef CSD_SRC_EN
     /* Host-pair feed to the resampler client. Frames handed to the EQ task
      * are fed there, AFTER filtering (same DSP->resampler order as before);
      * every other frame (bypass, delay preset, fill/overrun pass-throughs)
@@ -497,9 +575,9 @@ void csd_dsp_frame(unsigned *s)
      * (11.12.6 witness: feed_pc=3, task frozen, eq_frames static). Armed
      * means task-owned, full stop (csd_eq_ring.c enqueues even when
      * disengaged while armed, for exactly this reason). */
-    if (!eq_pushed && !csd_feed_owner && !csd_ups_armed()) {
+    if (!eq_pushed && !csd_feed_owner && !csd_src_armed()) {
         s_feedcalls_audio++;
-        csd_ups_feed((int)s[0], (int)s[1]);
+        csd_src_feed((int)s[0], (int)s[1]);
     }
 #endif
 }
@@ -1069,17 +1147,17 @@ csd_mb_note_dac_sample(0u, CSD_NODE_PREDSP, (int)sampsFromUsbToAudio[0]);
     sampsFromAudioToUsb[0] = sampsFromUsbToAudio[0];
     sampsFromAudioToUsb[1] = sampsFromUsbToAudio[1];
 #endif
-#ifdef CSD_UPSAMPLE_EN
+#ifdef CSD_SRC_EN
     /* Armed mic feed (2026-11-11, F-B; seam per glm53f reviews
      * deleg_d22b56ad). HOT-PATH RULE (measured, 11.11.7 bisect vs 11.11.8):
      * the disarmed hot path here is ONE load + branch on FILE-LOCAL data --
-     * a cross-file call per UBM frame (csd_ups_mic_owner(), 11.11.7) blew
+     * a cross-file call per UBM frame (csd_src_mic_owner(), 11.11.7) blew
      * the 384 kHz audio() budget and broke the certified ratio-1 legs
      * (periodic ~192-word mic dropouts). The gate and the pair below are
-     * written by the SAME core that runs this loop: csd_ups_slot's tap
-     * commit (csd_ups_block.c, runs in this audio() iteration) publishes
+     * written by the SAME core that runs this loop: csd_src_slot's tap
+     * commit (csd_src_block.c, runs in this audio() iteration) publishes
      * the pair; cold config paths (set_want/set_enabled/note_wire_rate/
-     * ups_reconfigure) publish the gate. When armed the words are the last
+     * src_reconfigure) publish the gate. When armed the words are the last
      * wire pair the pop-side tap committed; nothing else writes these mic
      * slots armed (ADC is not fed at wire rate) -- which is why the armed
      * mic read uninitialized RAM before these lines, while the same RAM
@@ -1091,12 +1169,12 @@ csd_mb_note_dac_sample(0u, CSD_NODE_PREDSP, (int)sampsFromUsbToAudio[0]);
      * mode 2 skips the mirror overwrite so the words the audiohub port
      * decimator published from ADC1 reach the host untouched. REVERT with
      * the echo block. */
-    if (csd_feed_owner && g_csd_ups_echo_mode != 2u)   /* EXPERIMENT 11.11.34 DUAL ECHO: even frames
-                           * carry the feed-IN pair (what csd_ups_feed
+    if (csd_feed_owner && g_csd_src_echo_mode != 2u)   /* EXPERIMENT 11.11.34 DUAL ECHO: even frames
+                           * carry the feed-IN pair (what csd_src_feed
                            * received), odd frames the last committed pop
-                           * pair (what csd_ups_slot emitted). REVERT. */
+                           * pair (what csd_src_slot emitted). REVERT. */
     {
-        if (g_csd_ups_echo_mode == 1u) {
+        if (g_csd_src_echo_mode == 1u) {
             sampsFromAudioToUsb[0] = (unsigned)csd_feed_w0;
             sampsFromAudioToUsb[1] = (unsigned)csd_feed_w1;
         } else {
@@ -1150,10 +1228,10 @@ csd_mb_note_dac_sample(0u, CSD_NODE_PREDSP, (int)sampsFromUsbToAudio[0]);
  * config/clear is executed HERE, adopting posted requests -- engine state has
  * exactly one writer core after adoption. */
 extern void thread_speed(void);
-/* REVERT(dp201): task-side freeze witnesses (defined in csd_ups_block.c;
+/* REVERT(dp201): task-side freeze witnesses (defined in csd_src_block.c;
  * same volatile-in-C / plain-extern-in-XC pattern as csd_pop_seq). */
 extern unsigned g_csd_eq_stage, g_csd_eq_stage_t;
-extern unsigned csd_ups_now(void);
+extern unsigned csd_src_now(void);
 
 #ifndef CSD_DSP_INLINE_EQ
 /* Not compiled in the inline A/B arm: there the frame hook writes the EQ
@@ -1212,7 +1290,7 @@ void csd_dsp_eq_task(void)
         if (g_csd_probe_mask & 16u) {   /* REVERT(dp201): task-loop stage
          * witness, bit4-gated per dp202 lean-gate (was an unconditional
          * timer read per task loop at idle ~0.8 M/s). */
-            g_csd_eq_stage = 1u; g_csd_eq_stage_t = csd_ups_now(); }
+            g_csd_eq_stage = 1u; g_csd_eq_stage_t = csd_src_now(); }
         if (!csd_eq_take_ready()) {
             /* Idle backoff (XC select/timerafter): re-seed from the live
              * timer so a busy phase can never leave a stale deadline that
@@ -1236,7 +1314,7 @@ void csd_dsp_eq_task(void)
          * is CLEARED (preset 0 runs CSD_ENGINE_CLEAR, which sets fd_rate=-1),
          * and csd_dsp_fd_frame indexes csd_dsp_fd_rates[fd_rate] -- an
          * out-of-range read that would emit garbage. READY==0 now means
-         * pass-through: the pair reaches csd_ups_feed unchanged, which is
+         * pass-through: the pair reaches csd_src_feed unchanged, which is
          * exactly what a band-OFF stream must do. REVERT: drop the if. */
         csd_eq_take_commit(s[0], s[1]);
 #ifdef CSD_EQ_DIAG_WITNESS
@@ -1244,11 +1322,11 @@ void csd_dsp_eq_task(void)
         g_csd_eq_frames++;
         { unsigned d = e1 - e0; if (d > g_csd_eq_ticks_max) g_csd_eq_ticks_max = d; }
 #endif
-#ifdef CSD_UPSAMPLE_EN
+#ifdef CSD_SRC_EN
         /* Frames that reached the task were filtered here, so the resampler
          * client is fed AFTER the filter, in order, from here. */
         s_feedcalls_task++;
-        csd_ups_feed((int)s[0], (int)s[1]);
+        csd_src_feed((int)s[0], (int)s[1]);
 #endif
     }
 }

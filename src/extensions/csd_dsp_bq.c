@@ -300,7 +300,7 @@ unsigned csd_dsp_kernel_request_en(void)   { return k_en; }
  * same rule as g_csd_xfer_* in xua_audiohub.xc); only the increments are
  * behind CSD_EQ_DIAG_WITNESS. Writers: audiohub core. Reader: diag thread,
  * informational only. REVERT: delete these and the guarded increments, and
- * drop the tail fields they feed from DIAG:UPSAMPLing:INFO?. */
+ * drop the tail fields they feed from DIAG:SRC:INFO?. */
 unsigned g_csd_bq_calls[2];      /* engine invocations per channel */
 unsigned g_csd_bq_in_or[2];      /* OR of every input word, per channel */
 unsigned g_csd_bq_in_last[2];    /* last input word seen, per channel */
@@ -313,7 +313,7 @@ unsigned g_csd_bq_clear_calls;   /* bq_clear invocations */
 /* Filter one stereo frame in place, dispatching on the adopted engine.
  *
  * ENGINE COST, measured 2026-11-10 on this board (CSD_EQ_DIAG_WITNESS,
- * DIAG:UPSAMPLing:INFO? fields eq_ticks_max / xt_ubm): the two per-frame
+ * DIAG:SRC:INFO? fields eq_ticks_max / xt_ubm): the two per-frame
  * adsp_biquad VPU asm calls cost ~98 reference (10 ns) ticks. At 384 kHz the
  * audiohub loop must complete a frame in ~2083 core cycles (2.6 us) and the
  * preset-0 control already sits at the wire rate with no measurable margin,

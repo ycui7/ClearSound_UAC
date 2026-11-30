@@ -1,7 +1,7 @@
 #!/bin/bash
 # Diagnostic twin of the 16e release image: build recipe byte-identical to
 # tools/qualification/build_upsampler.sh EXCEPT -DSPECIALTYCIRCUITS_RELEASE
-# removed (restores the full SCPI diag table incl. DIAG:UPSAMPLing:PHASE /
+# removed (restores the full SCPI diag table incl. DIAG:SRC:PHASE /
 # INFO? / GENerator). Data-path code is untouched by that switch (verified
 # 2026-11-27: sites are vendor strings, gen mailbox debug, counters).
 # Built from pinned commit 6aec215 in worktree ../wt_diag16e.
@@ -22,7 +22,7 @@ export XCC_TARGET_PATH="$XMOS_HOME/targets:$XMOS_TOOL_PATH/targets:$XMOS_TOOL_PA
 export PATH="$XMOS_TOOL_PATH/bin:$PATH"
 
 FLAGS="-DPCM_DSP_EN=1;-DCSD_DIAG_MIDI=1;-DCSD_GEN_EN=1;-DMIXER=1;-DMAX_MIX_COUNT=0;-DCSD_IDLE_POWER;-DCSD_PW_TRACE"
-FLAGS="$FLAGS;-DCSD_UPSAMPLE_EN=1;-DCSD_UPS_ASYNC"
+FLAGS="$FLAGS;-DCSD_SRC_EN=1;-DCSD_SRC_ASYNC"
 if [ -n "${CSD_EXTRA_FLAGS:-}" ]; then FLAGS="$FLAGS;${CSD_EXTRA_FLAGS}"; fi
 
 cmake -B build -DEXTRA_BUILD_FLAGS="$FLAGS" \

@@ -1,6 +1,6 @@
 #include "dsp/fd_block_fir.h"
 
-int32_t __attribute__((aligned (8))) coefs_csdups_r4p1[256] = {
+int32_t __attribute__((aligned (8))) coefs_csdsrc_r4p1[256] = {
   1073735608,	   410903471,	   766207585,	  -752228690,	
     19767414,	 -1073575697,	  -738019066,	  -779946483,	
  -1073051574,	   -39523059,	  -793395437,	   723540381,	
@@ -66,20 +66,20 @@ int32_t __attribute__((aligned (8))) coefs_csdups_r4p1[256] = {
   -437564318,	  -715972478,	  -711066021,	  -107127953,	
   -407708113,	   418484660,	   142780318,	   441097684
 };
-bfp_complex_s32_t coef_blocks_csdups_r4p1[1] = {
-	{.data = (complex_s32_t*)(coefs_csdups_r4p1 + 0), .length = 128, .exp = -30, .flags = 0, .hr = 0}
+bfp_complex_s32_t coef_blocks_csdsrc_r4p1[1] = {
+	{.data = (complex_s32_t*)(coefs_csdsrc_r4p1 + 0), .length = 128, .exp = -30, .flags = 0, .hr = 0}
 };
-fd_fir_filter_t fd_fir_filter_csdups_r4p1 = {
-	.coef_blocks = coef_blocks_csdups_r4p1,
+fd_fir_filter_t fd_fir_filter_csdsrc_r4p1 = {
+	.coef_blocks = coef_blocks_csdsrc_r4p1,
 	.td_block_length = 256,
 	.block_count = 1,
 	.taps_per_block = 64,
 };
 //This is the count of int32_t words to allocate for one data channel.
-//i.e. int32_t channel_data[csdups_r4p1_DATA_BUFFER_ELEMENTS] = { 0 };
-#define csdups_r4p1_DATA_BUFFER_ELEMENTS (((sizeof(bfp_complex_s32_t) * 1) / sizeof(int32_t)) + (65) + (128) + (256) + 2)
+//i.e. int32_t channel_data[csdsrc_r4p1_DATA_BUFFER_ELEMENTS] = { 0 };
+#define csdsrc_r4p1_DATA_BUFFER_ELEMENTS (((sizeof(bfp_complex_s32_t) * 1) / sizeof(int32_t)) + (65) + (128) + (256) + 2)
 
-#define csdups_r4p1_TD_BLOCK_LENGTH (256)
-#define csdups_r4p1_BLOCK_COUNT (1)
-#define csdups_r4p1_FRAME_ADVANCE (128)
-#define csdups_r4p1_FRAME_OVERLAP (65)
+#define csdsrc_r4p1_TD_BLOCK_LENGTH (256)
+#define csdsrc_r4p1_BLOCK_COUNT (1)
+#define csdsrc_r4p1_FRAME_ADVANCE (128)
+#define csdsrc_r4p1_FRAME_OVERLAP (65)

@@ -24,9 +24,9 @@ unsigned csd_ps_fresh_get(void);    /* REVERT(dp196): wire fresh clock */
 unsigned csd_ps_wire_get(void);     /* REVERT(dp198): wire frame beat */
 extern unsigned g_csd_p_err, g_csd_p_dwl, g_csd_p_ptkxi; /* REVERT(dp198) */
 extern unsigned g_csd_p_tdl, g_csd_p_pndl;               /* REVERT(dp198) */
-/* csd_ups_block.c */
-unsigned csd_ups_armed(void);
-unsigned csd_ups_diag_out_hz(void);
+/* csd_src_block.c */
+unsigned csd_src_armed(void);
+unsigned csd_src_diag_out_hz(void);
 /* REVERT(dp185): segment witnesses (defined in xua_audiohub.xc TU; producer
  * fills [6]=whole pass, [7]=produce_pair when probe mask bit4 set). */
 extern unsigned g_csd_probe_mask;
@@ -52,7 +52,7 @@ void csd_ps_thread(void)
     while (1)
     {
         g_csd_psw_alive++;
-        if (!csd_ups_armed())
+        if (!csd_src_armed())
         {
             unsigned now; pt :> now;
             pt when timerafter(now + 100000u) :> void;   /* 1 ms idle */
@@ -67,7 +67,10 @@ void csd_ps_thread(void)
          * starves (honest repeat) -> if the wire rate jumps, the producer
          * core/thread contends with the wire loop; if not, the wall is
          * inside the wire thread. */
-        if (g_csd_probe_mask & 64u)
+        /* DISABLED (2026-11-30): wire loop pops directly inline from src_qp
+         * with zero async drift; park producer thread so it doesn't compete
+         * for tile-1 issue slots or steal from src_qp. */
+        if (1 || (g_csd_probe_mask & 64u))
         {
             unsigned now; pt :> now;
             pt when timerafter(now + 100000u) :> void;
@@ -91,7 +94,7 @@ void csd_ps_thread(void)
             static unsigned nrate = 16u;
             if (++nrate >= 16u)
             { nrate = 0u;
-            unsigned pf_now = csd_ups_diag_out_hz();
+            unsigned pf_now = csd_src_diag_out_hz();
             if (pf_now >= 44100u && pf_now <= 768000u && pf_now != pf)
             {
                 pf  = pf_now;
