@@ -26,7 +26,7 @@ FLAGS="$FLAGS;-DCSD_SRC_EN=1;-DCSD_SRC_ASYNC"
 if [ -n "${CSD_EXTRA_FLAGS:-}" ]; then FLAGS="$FLAGS;${CSD_EXTRA_FLAGS}"; fi
 
 cmake -B build -DEXTRA_BUILD_FLAGS="$FLAGS" \
-  -DXMOS_DEP_DIR_lib_xua="$HOME/sw-audio-sc/lib_xua_diag16e" \
+  -DXMOS_DEP_DIR_lib_xua="$HOME/sw-audio-sc/lib_xua" \
   </dev/null > /tmp/diag_cmake.log 2>&1 \
   || { echo CMAKE-FAIL; tail -20 /tmp/diag_cmake.log; exit 1; }
 # A/B provenance: no other tree's path may appear in the generated build files
