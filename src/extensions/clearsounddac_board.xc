@@ -14,6 +14,7 @@ extern "C" {
 #include "csd_version.h"
 #include "csd_identity.h"     /* AUDIOHW_CMD_IDENTITY server: identity accessors */
 #include "button_debounce.h"
+#include "button_pair_fsm.h"
 #include "xua_defs.h"
 /* Power actuator command codes (CSD_PW_CMD_*). Included OUTSIDE the PCM_DSP_EN
  * gate on purpose: pw_execute_cmd() is compiled whenever CSD_IDLE_POWER is set,
@@ -22,14 +23,27 @@ extern "C" {
 #ifdef CSD_IDLE_POWER
 #include "csd_power_state.h"
 #endif
-#if PCM_DSP_EN
-#include "csd_dsp.h"
-#ifdef CSD_GEN_EN
-#include "csd_gen.h"
-#include "csd_power_state.h"        /* csd_mb_note_hwcfg: proves the bring-up ran */
 #include "csd_trim_store.h" /* L/R trim persistence: this task is the ONLY
                              * caller -- the SQI ports live on this tile. See
-                             * csd_trim_store.h. */
+                             * csd_trim_store.h. Moved OUT of the PCM_DSP_EN
+                             * gate: the trim handlers run in every build, so
+                             * the declarations must too (basic-build fix). */
+#include "csd_gen.h"   /* trim conversion decls: the board's trim handlers run
+                        * in every build and the header is scalar-only control
+                        * surface (csd_gen.xc is the only TU that pulls the core
+                        * tables). Moved out of the CSD_GEN_EN gate -- the
+                        * generator FEATURE stays off in basic builds. */
+#if PCM_DSP_EN
+#include "csd_dsp.h"
+#ifdef CSD_SRC_EN
+#include "csd_src_block.h"     /* the upsampling DSP block engine: option + fabric surface */
+#ifdef CSD_SRC_ASYNC
+/* lib_xua audiohub's runtime USB->I2S ratio (xua_audiohub.xc). File scope:
+ * xcc refuses function declarations in local scope. */
+void xua_csd_set_usb_ratio(unsigned r);
+#endif
+#endif
+#include "csd_power_state.h"        /* csd_mb_note_hwcfg: proves the bring-up ran */
 #endif
 #include "csd_vol_mailbox.h"
 #ifdef CSD_IDLE_POWER
@@ -38,7 +52,6 @@ extern "C" {
                               * host volume/mute here; this task drains it in
                               * its select loop. Same tile, so a static is
                               * visible to both -- see csd_vol_mailbox.h. */
-#endif
 
 #include <debug_print.h>
 #include <math.h>
@@ -46,6 +59,14 @@ extern "C" {
 #include <xscope.h>
 #include <print.h>
 #include <stdlib.h>
+
+/* REVERT(dp168 2026-11-13): CSD_SRC_ASYNC was only ever passed through the
+ * phantom EXTRA_BUILD_FLAGS — every #ifdef CSD_SRC_ASYNC region in the app
+ * and lib compiled OUT (verified: symbol table + link of both worlds).
+ * Forcing it here, where the arm path lives. */
+#ifndef CSD_SRC_ASYNC
+#define CSD_SRC_ASYNC 1
+#endif
 
 //#define SC_COLOR_DEBUG_OUTPUT
 
@@ -153,8 +174,68 @@ on tile[0]: clock c_trim_qspi = XS1_CLKBLK_3;
 
 /* Host mute intent + display state. Written only by AudioHwRemoteTile0. */
 static unsigned host_muted = 0;
+
+/* ---- upsampling option: XMOS 8x + ES9219Q internal FIR bypass -------------
+ *
+ * ONE flag covers both halves because they are one decision, not two: feeding
+ * the chip 8x data while its own oversampling FIR is still engaged would
+ * interpolate twice and produce nonsense, and bypassing the FIR without 8x
+ * data starves the modulators (datasheet v1.3 p22, Table 3 p13). There is
+ * deliberately no way to set them apart.
+ *
+ * DEFAULT IS OFF. s_osf_want/s_osf_applied start at 0, which keeps the
+ * built-in filter -- the acoustically proven configuration.
+ *
+ * THE INTERLOCK. Bypass is granted only when the codec is actually being fed a
+ * 384 kHz or 352.8 kHz frame clock, as reported by tile[1] after AudioHwConfig.
+ * Anything else is refused and the built-in filter stays on, because at a
+ * 48 kHz frame clock the chip would be starved by a factor of 8 -- silent
+ * corruption, not degraded sound. A refusal increments s_osf_refusals so the
+ * rig can tell "off" from "asked for and denied".
+ *
+ * These live on tile[0]: the I2C server is the only writer of codec registers,
+ * and the OSF bit is forced in its REGWR handler (see below) so that a rate
+ * change or a mute from tile[1] cannot quietly undo the bypass. */
+static unsigned s_osf_want     = 0;   /* requested by the config option   */
+static unsigned s_osf_applied  = 0;   /* what reg 7 bit 3 actually holds  */
+/* Operator-disable latch. DIAG:SRC:STATe 0 is the operator's LAST
+ * explicit word: it must beat both the persisted journal (a lagged or failed
+ * flash write left the old enable coming back through TRIM_UPS_GET) and the
+ * board's own rate-change re-grant (DAC_UPS_SET(1,0) re-publishes
+ * s_osf_want=1, and the TRIM_UPS_GET OR-in used to feed that straight back
+ * into csd_AudioHwConfig -- a want bit that is only ever OR-ed in can never
+ * return to 0). The want=0 branch of UPS_SET is the only writer of 1 (only
+ * the SCPI disable path sends want=0); an explicit STATe 1 with persist=1
+ * clears it, the board's persist=0 re-grant must not. Boot default 0
+ * honours the persisted intent. */
+static unsigned s_osf_session_off = 0;
+static unsigned s_osf_force_landed = 0; /* last config really forced the wire
+                                         * rate (samFreq != host_hz): the ONLY
+                                         * legitimate cause of a family frame
+                                         * clock. A 384 kHz HOST stream puts
+                                         * s_hwcfg_samfreq at 384000 with no
+                                         * resampling at all, and bypassing
+                                         * the codec OSF FIR there starves the
+                                         * modulators -- the 384 kHz silence. */
+static unsigned s_hwcfg_samfreq = 0;  /* frame clock tile[1] configured   */
+static unsigned s_osf_refusals = 0;   /* enable attempts denied           */
+
+static unsigned csd_osf_bits(void)
+{
+    return s_osf_applied ? ES9219Q_BYPASS_OSF_BIT : 0u;
+}
+
+/* ---- FIR filter preset (owner request 2026-11-16) ------------------------
+ * Runtime-selected ES9219Q 8x FIR: reg 7 bits [7:5]. The compile-time macro
+ * is the BOOT default only (variant images keep their identity); the
+ * two-button hold and DIAG:FILTer toggle this at runtime. Every reg-7 write
+ * composes its top bits from here (see csd_reg7_compose), so no call site
+ * can desync the filter from the reported state. Toggle = XOR 0xC0 flips
+ * 3'b000 (linear phase) <-> 3'b110 (hybrid); the only two legal presets. */
+static unsigned s_filter_bits = ES9219Q_FILTER_SHAPE;
 static unsigned led_state  = LED_ST_SOLID_RED;
-static unsigned led_on     = 1;      /* blink phase */
+static unsigned led_on     = 1;      /* blink phase (error states) */
+static unsigned led_flt_on = 1;      /* blink phase: D2-B linear-phase flash */
 static unsigned led_tier   = 0;      /* last rate tier */
 /* Last 8D reset word requested by GPIO_WR bank 0; the renderer ORs LED bits
  * on top of it so both intents compose inside the one writer task. */
@@ -171,33 +252,45 @@ static void led_write_words(unsigned v4f, unsigned v4e, unsigned v8d, unsigned d
 
 static void led_render(void)
 {
+    unsigned v4f, v4e, v8d, d3g;
     switch (led_state) {
         case LED_ST_MUTED:       /* every lit die is blue */
-            led_write_words(0x0B, 0x0B, LED_8D_OFF_BITS, 1);
+            v4f = 0x0B; v4e = 0x0B; v8d = LED_8D_OFF_BITS; d3g = 1;
             break;
         case LED_ST_CHIPID_FAIL:
         case LED_ST_BYPASS:
-            if (led_on) led_write_words(0xD, 0x7, 0x70, 1);   /* D1-R, D2-R, D3-R */
-            else        led_write_words(0xF, 0xF, LED_8D_OFF_BITS, 1);
+            if (led_on) { v4f = 0xD; v4e = 0x7;  v8d = 0x70; d3g = 1; }  /* D1-R, D2-R, D3-R */
+            else        { v4f = 0xF; v4e = 0xF;  v8d = LED_8D_OFF_BITS; d3g = 1; }
             break;
         case LED_ST_ALL_OFF:
-            led_write_words(0xF, 0xF, LED_8D_OFF_BITS, 1);
+            v4f = 0xF; v4e = 0xF; v8d = LED_8D_OFF_BITS; d3g = 1;
             break;
         case LED_ST_RATE:
             /* Words verified against the XU316-1024-QF60A datasheet pad table +
              * current ASB netlist (LOW = lit): 4F{b1 D1-R, b2 D1-B, b3 D2-G},
              * 4E{b2 D2-B, b3 D2-R}, 8D{b6 D1-G, b7 D3-R}, 1A{D3-G}. Tiers accumulate. */
             switch (led_tier) {
-                case 1:  led_write_words(0xF, 0xF, 0xB0, 1); break;   /* D1-G */
-                case 2:  led_write_words(0x7, 0xF, 0xB0, 1); break;   /* +D2-G */
-                case 3:  led_write_words(0x7, 0xF, 0x00, 0); break;   /* +D3 yellow (D3-R b7 low, D3-G low) */
-                default: led_write_words(0x7, 0xF, 0xB0, 0); break;   /* tier4/DSD: all green */
+                case 1:  v4f = 0xF; v4e = 0xF; v8d = 0xB0; d3g = 1; break; /* D1-G */
+                case 2:  v4f = 0x7; v4e = 0xF; v8d = 0xB0; d3g = 1; break; /* +D2-G */
+                case 3:  v4f = 0x7; v4e = 0xF; v8d = 0x00; d3g = 0; break; /* +D3 yellow (D3-R b7 low, D3-G low) */
+                default: v4f = 0x7; v4e = 0xF; v8d = 0xB0; d3g = 0; break; /* tier4/DSD: all green */
             }
             break;
         default:                 /* SOLID_RED */
-            led_write_words(0xD, 0x7, 0x70, 1);
+            v4f = 0xD; v4e = 0x7; v8d = 0x70; d3g = 1;
             break;
     }
+    /* Linear-phase indication: D2 blue (4E b2, active-LOW) flashes at 1 Hz
+     * while the ES9219Q filter preset is linear phase (reg 7 [7:5] == 000).
+     * Lowest display priority -- muted (blue-solid owns the die) and the
+     * error states keep their proven display untouched. */
+    if ((led_state == LED_ST_RATE || led_state == LED_ST_ALL_OFF ||
+         led_state == LED_ST_SOLID_RED) &&
+        ((s_filter_bits >> 5) & 0x7u) == 0u) {
+        if (led_flt_on) v4e &= ~0x4u;   /* lit  (drive low) */
+        else            v4e |=  0x4u;   /* dark               */
+    }
+    led_write_words(v4f, v4e, v8d, d3g);
 }
 
 static inline void ES9219Q_REGREAD(unsigned reg, unsigned &val, client interface i2c_master_if i2c)
@@ -206,14 +299,57 @@ static inline void ES9219Q_REGREAD(unsigned reg, unsigned &val, client interface
     val = i2c.read_reg(ES9219Q_I2C_DEVICE_ADDR, reg, result);
 }
 
+/* Register-write log (see AUDIOHW_CMD_REGS_CLEAR/GET). Single choke point:
+ * every codec write in this file goes through ES9219Q_REGWRITE or the PLL
+ * variant below, so the ring is complete by construction. Bounded, no
+ * allocation, no blocking -- safe on the I2C server. */
+#define CSD_REGLOG_N 512u
+static unsigned s_reglog_r[CSD_REGLOG_N];
+static unsigned s_reglog_v[CSD_REGLOG_N];
+static unsigned s_reglog_n = 0u;
+static void reglog_put(unsigned r, unsigned v)
+{
+    const unsigned n = s_reglog_n;
+    if (n < CSD_REGLOG_N) { s_reglog_r[n] = r; s_reglog_v[n] = v; s_reglog_n = n + 1u; }
+}
+
 static inline void ES9219Q_REGWRITE(unsigned reg, unsigned val, client interface i2c_master_if i2c)
 {
+    reglog_put(reg, val);
     i2c.write_reg(ES9219Q_I2C_DEVICE_ADDR, reg, val);
 }
 
 static inline void ES9219Q_PLL_REGWRITE(unsigned reg, unsigned val, client interface i2c_master_if i2c)
 {
+    reglog_put(0x10000u | reg, val);      /* PLL/SYNC device, tagged */
     i2c.write_reg(ES9219Q_SYNC_I2C_DEVICE_ADDR, reg, val);
+}
+
+/* The ONE composer for reg 7 (FILTER_SHAPE & SYSTEM_MUTE): filter bits from
+ * s_filter_bits, OSF bit from csd_osf_bits(), everything else (mute etc.)
+ * from the caller. This is both the single source of truth for the filter
+ * state and the funnel that already denied call sites the OSF bit; the
+ * REGWR proxy funnels through it too, so SCPI cannot desync the filter. */
+static unsigned csd_reg7_compose(unsigned low)
+{
+    return (s_filter_bits & 0xE0u)
+         | (csd_osf_bits() & 0x08u)
+         | (low & ~0xE8u);
+}
+
+static void csd_reg7_write(unsigned low, client interface i2c_master_if i2c)
+{
+    ES9219Q_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE, csd_reg7_compose(low), i2c);
+}
+
+/* One implementation of the filter flip, shared by the button hold path and
+ * the AUDIOHW_CMD_FILTER_TOGGLE (SCPI) path so the two can never drift. */
+static void csd_filter_apply_toggle(client interface i2c_master_if i2c)
+{
+    s_filter_bits ^= 0xC0u;
+    csd_reg7_write(host_muted ? ES9219Q_MUTE : ES9219Q_UNMUTE, i2c);
+    led_render();     /* D2-B linear-phase flash follows the toggle now */
+    debug_printf("FILTER_TOGGLE preset:%d\n", s_filter_bits >> 5u);
 }
 
 #define VOL_INTERNAL_MIN_DB8 (-64 * 256)
@@ -410,6 +546,7 @@ static void vol_apply_all(client interface i2c_master_if i2c)
     vol_apply_digital(1, aCom, i2c);
 }
 
+
 /* ---- Host-request appliers (chanend diet 2026-11-04): the two bodies the
  * c[] channel cases used to hold, extracted so the mailbox drain tick can
  * call the same code. The codec registers must have exactly one writer path
@@ -451,9 +588,7 @@ static void vol_apply_host_mute(unsigned muted, client interface i2c_master_if i
     if (muted != host_muted)
     {
         host_muted = muted;
-        ES9219Q_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,
-            (ES9219Q_FILTER_SHAPE | ES9219Q_BYPASS_OSF |
-             (muted ? ES9219Q_MUTE : ES9219Q_UNMUTE)), i2c);
+        csd_reg7_write((muted ? ES9219Q_MUTE : ES9219Q_UNMUTE), i2c);
         led_state = muted ? LED_ST_MUTED
                           : ((led_tier != 0) ? LED_ST_RATE : LED_ST_ALL_OFF);
         led_render();
@@ -529,8 +664,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
             led_render();
             break;
         case CSD_PW_CMD_DAC_OFF:
-            ES9219Q_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,
-                (ES9219Q_FILTER_SHAPE | ES9219Q_BYPASS_OSF | ES9219Q_MUTE), i2c);
+            csd_reg7_write(ES9219Q_MUTE, i2c);
             /* DAC_MUTE_N = 8D bit4 low, and hold the codec in reset. */
             gpio_8d_reset &= ~0x30u;
             led_render();
@@ -597,6 +731,21 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
     timer btn_up_tmr, btn_dn_tmr;
     unsigned btn_up_to = 0, btn_dn_to = 0;
     const unsigned BTN_DEBOUNCE_TICKS = 5000000u;   /* 50 ms @ 100 MHz */
+    /* Two-button hold (owner request 2026-11-16): BOTH buttons stably
+     * pressed for >1 s toggles the codec FIR preset. Decision logic is the
+     * pure btn_pair_fsm_* functions (xsim-proven 2026-11-16, 8 scenarios);
+     * this select loop is the wrapper: edges arm the windows, window expiry
+     * RE-SAMPLES the pad (2026-11-16 fix: the old code acted on the value
+     * latched at the edge, so a sub-window spike could phantom-step the
+     * volume), and a third timer measures the hold. Arm it whenever
+     * hold_armed rises; the FSM validates stability at expiry. */
+    btn_pair_fsm_t btn_pair;
+    btn_pair_fsm_init(&btn_pair);
+    timer btn_both_tmr;
+    unsigned btn_both_to = 0, do_both = 0;
+    const unsigned BTN_HOLD_TICKS = 20u * BTN_DEBOUNCE_TICKS;  /* 1 s
+        * (was 100u x -- 50 ms x 100 = 5 s, not 1 s; found by the full-loop
+        * xsim sim 2026-11-16) */
     set_port_pull_down(p_butt_up);
     set_port_pull_down(p_butt_down);
 
@@ -746,6 +895,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                         led_state = (led_tier != 0) ? LED_ST_RATE : LED_ST_ALL_OFF;
                     }
                 }
+                led_flt_on = !led_flt_on;         /* 1 Hz D2-B linear-phase flash */
 #ifdef CSD_PW_TRACE
                 {   /* DIAGNOSTIC (temporary): prove this select is reached,
                      * i.e. the server is not stuck inside another case. */
@@ -789,7 +939,22 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     break;
                 }
 #endif
-                if (cmd == AUDIOHW_CMD_PLLREGWR)
+                if (cmd == AUDIOHW_CMD_REGS_CLEAR)
+                {
+                    s_reglog_n = 0u;
+                }
+                else if (cmd == AUDIOHW_CMD_REGS_GET)
+                {
+                    unsigned idx;
+                    c[i] :> idx;
+                    const unsigned n = s_reglog_n;
+                    c[i] <: n;
+                    if (idx < n && idx < CSD_REGLOG_N) {
+                        c[i] <: s_reglog_r[idx];
+                        c[i] <: s_reglog_v[idx];
+                    } else { c[i] <: 0u; c[i] <: 0u; }
+                }
+                else if (cmd == AUDIOHW_CMD_PLLREGWR)
                 {
                     unsigned regAddr, regValue;
                     c[i] :> regAddr;
@@ -801,7 +966,153 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     unsigned regAddr, regValue;
                     c[i] :> regAddr;
                     c[i] :> regValue;
+                    /* Reg 7 carries the OSF bypass. Any writer asking for reg 7
+                     * -- the init sequence, a mute from tile[1], the SCPI
+                     * REGister:WRITE probe -- gets the bit that the option
+                     * says, so no call site can quietly re-enable the chip's
+                     * FIR while the option is on. */
+                    if (regAddr == ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE) {
+                        /* Adopt the writer's filter bits into the mirror
+                         * BEFORE composing, so a SCPI REGister:WRITE of reg 7
+                         * moves the state of record too (else the mirror and
+                         * the wire desync). OSF/mute composition follows. */
+                        s_filter_bits = regValue & 0xE0u;
+                        regValue = csd_reg7_compose(regValue);
+                    }
                     ES9219Q_REGWRITE(regAddr, regValue, i2c);
+                }
+                else if (cmd == AUDIOHW_CMD_FILTER_TOGGLE)
+                {
+                    /* SCPI hook: same implementation as the button hold. */
+                    csd_filter_apply_toggle(i2c);
+                }
+                else if (cmd == AUDIOHW_CMD_FILTER_STATE)
+                {
+                    /* The codec cannot be read back (dead I2C read path);
+                     * the owner's s_filter_bits IS the state last published. */
+                    c[i] <: ((s_filter_bits >> 5u) & 7u);
+                }
+                else if (cmd == AUDIOHW_CMD_HWCFG_RATE)
+                {
+                    /* tile[1] reports the frame clock it has just configured
+                     * AND whether that config FORCED the rate (samFreq came
+                     * from the family map, not the host). The interlock below
+                     * reads the pair: a 384 kHz HOST stream also puts the
+                     * codec frame clock at 384000, with no resampling behind
+                     * it -- granting the OSF bypass for that was the 384 kHz
+                     * bench silence. */
+                    c[i] :> s_hwcfg_samfreq;
+                    c[i] :> s_osf_force_landed;
+                }
+                else if (cmd == AUDIOHW_CMD_UPS_SET)
+                {
+                    unsigned want, persist, reply, ovr8;
+                    c[i] :> want;
+                    c[i] :> persist;
+                    c[i] :> ovr8;
+                    if (want) {
+                        /* Grant the codec OSF bypass only where the resampler
+                         * client is legitimately running: the frame clock is
+                         * a family wire rate AND that clock is ours -- the
+                         * rate force landed on this or the last config. */
+                        const unsigned famclk =
+                            (s_hwcfg_samfreq == 384000u ||
+                             s_hwcfg_samfreq == 352800u) ? 1u : 0u;
+                        if (famclk && s_osf_force_landed && ovr8) {
+                            s_osf_want    = 1u;
+                            s_osf_applied = 1u;
+                        } else {
+                            /* Refuse. At any other frame clock the modulators
+                             * would be starved by 8x -- silence, not hiss. */
+                            s_osf_want    = 1u;   /* intent stands; it retries
+                            s_osf_applied = 0u;      at the next rate change */
+                            s_osf_refusals++;
+                        }
+                        if (persist) {
+                            /* The operator's explicit STATe 1 out-ranks any
+                             * earlier STATe 0 latch. The board's re-grant path
+                             * (rate-change mirror) sends persist=0 and must
+                             * NOT clear the latch: only an operator command
+                             * re-arms past an operator disable. */
+                            s_osf_session_off = 0u;
+                        }
+                    } else {
+                        s_osf_want    = 0u;
+                        s_osf_applied = 0u;
+                        if (persist) {
+                            /* The OPERATOR's last word: beat the journal and
+                             * any racing re-grant until an explicit STATe 1.
+                             * persist=0 (the board's revoke path) must NOT
+                             * latch: it mirrors state, not intent. */
+                            s_osf_session_off = 1u;
+                        }
+                    }
+                    /* Land it now rather than waiting for the next mute. */
+                    ES9219Q_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,
+                        (ES9219Q_FILTER_SHAPE | csd_osf_bits() |
+                         (host_muted ? ES9219Q_MUTE : ES9219Q_UNMUTE)), i2c);
+                    /* Persist only on an explicit operator command. Without the
+                     * flag, every rate change that re-granted the option would
+                     * append a NOR record and the 128-slot sector would fill up. */
+                    if (persist) {
+                        /* Persist the REQUEST, not the grant. Storing the grant
+                         * deadlocks the option: the force needs want, want comes
+                         * from the journal, the journal held only what the codec
+                         * accepted, and accepting needs a frame clock that only
+                         * the force produces. An operator's 'enable' must
+                         * survive to the next stream start and try again.
+                         * `applied` still reports the truth right now, and
+                         * refusals says why it is 0. */
+                        csd_trim_ups_set(s_osf_want);
+                        (void)csd_trim_journal_now(csd_trim_applied_packed());
+                    }
+                    reply = s_osf_applied;
+                    c[i] <: reply;
+                    c[i] <: s_hwcfg_samfreq;
+                    c[i] <: s_osf_refusals;
+                }
+                else if (cmd == AUDIOHW_CMD_TRIM_UPS_GET)
+                {
+                    /* Same lazy-load guard the timeout read uses: if the store
+                     * has not been loaded yet (no stream, no SCPI query), the
+                     * answer would otherwise be the zero initialiser and the
+                     * option would look unset forever. */
+                    if (csd_trim_status_word(1u) == 0u) (void) csd_trim_boot_load();
+                    /* 2026-11-09, ratio 2 bring-up: honour the session intent.
+                     * WHY: AudioHwConfig asks this command for the upsampling
+                     * intent on EVERY rate change (line ~1833), and it used to
+                     * get only the flash store. So an operator enable was
+                     * erased at the next SET_INTERFACE: DIAG:SRC:STATe 1
+                     * set s_osf_want here and journalled, yet the next
+                     * config re-read a 0 store, csd_src_set_enabled(0) ran, and
+                     * xua_csd_set_usb_ratio(1) pinned the pacer to 1. Measured:
+                     * a 192 kHz stream drains in 0.45 s and the ADC1 mic shows
+                     * the tone at 2x with 77.6% zero wire slots -- one wire
+                     * slot per host frame instead of two.
+                     * CHANGE: OR in s_osf_want, this tile's RAM intent. The
+                     * flash journal is untouched (no csd_trim_ups_set here), so
+                     * nothing is persisted -- persistence stays deferred by
+                     * owner directive. s_osf_want is 0 until an explicit
+                     * DIAG:SRC:STATe 1, so shipping behaviour is
+                     * unchanged; it resets on reboot.
+                     * 2026-11-10, two-clients fix: the OR term alone made the
+                     * want bit un-clearable from the config path -- the board's
+                     * own re-grant DAC_UPS_SET(1,0) re-publishes s_osf_want=1
+                     * and this reply feeds it straight back. The operator's
+                     * explicit STATe 0 now latches s_osf_session_off (tile[0]
+                     * UPS_SET want=0 branch), and until the next explicit
+                     * STATe 1 this answer is 0 regardless of store or re-grant.
+                     * REVERT: restore 'unsigned v = csd_trim_ups_get();' and
+                     * drop the OR term and the latch test. */
+                    unsigned v = s_osf_session_off ? 0u
+                                                   : (csd_trim_ups_get() | s_osf_want);
+                    c[i] <: v;
+                }
+                else if (cmd == AUDIOHW_CMD_UPS_GET)
+                {
+                    c[i] <: s_osf_applied;
+                    c[i] <: s_hwcfg_samfreq;
+                    c[i] <: s_osf_refusals;
                 }
                 else if(cmd == AUDIOHW_CMD_REGRD)
                 {
@@ -809,6 +1120,55 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     c[i] :> regAddr;
                     ES9219Q_REGREAD(regAddr, regVal, i2c);
                     c[i] <: regVal;
+                }
+                else if (cmd == AUDIOHW_CMD_KRNL_SEQ_PRE ||
+                         cmd == AUDIOHW_CMD_KRNL_SEQ_POST)
+                {
+                    /* Soft-ramp window around an atomic kernel update (see
+                     * the enum comment for the datasheet basis). Runs HERE,
+                     * in the sole owner of codec I2C and the mute register;
+                     * the diag thread only asks and waits for the reply. The
+                     * 300 ms wait blocks this tile-0 select (host volume
+                     * mailbox drain delayed by that much during a kernel
+                     * update -- nothing bit-timed lives on this task; the
+                     * software-LRCLK loop is tile[1] and pays nothing). */
+                    static unsigned krnl_ramp_events = 0;
+                    unsigned powered_down = 0u;
+#ifdef CSD_IDLE_POWER
+                    powered_down = pw_down;
+#endif
+                    if (!powered_down) {
+                        if (cmd == AUDIOHW_CMD_KRNL_SEQ_PRE) {
+                            /* rate 0: slowest hardware ramp (750 dB/s at the
+                             * 384 kHz wire); preserve the upper fields the
+                             * boot writer set (modulator linearity, DoP). */
+                            unsigned r6;
+                            ES9219Q_REGREAD(ES9219Q_DOP_N_VOL_RAMP_RATE, r6, i2c);
+                            ES9219Q_REGWRITE(ES9219Q_DOP_N_VOL_RAMP_RATE,
+                                             (r6 & ~7u), i2c);
+                            ES9219Q_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,
+                                (ES9219Q_FILTER_SHAPE | csd_osf_bits() |
+                                 ES9219Q_MUTE), i2c);
+                            timer krt; unsigned k0, k1;
+                            krt :> k0;
+                            do { krt :> k1; }
+                            while ((int)(k1 - k0) < 30000000);   /* 300 ms */
+                        } else {
+                            /* Unmute: the chip ramps back to the level the
+                             * (untouched) volume registers hold, then put the
+                             * boot ramp rate back for ordinary volume UI. */
+                            ES9219Q_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,
+                                (ES9219Q_FILTER_SHAPE | csd_osf_bits() |
+                                 (host_muted ? ES9219Q_MUTE : ES9219Q_UNMUTE)),
+                                i2c);
+                            ES9219Q_REGWRITE(ES9219Q_DOP_N_VOL_RAMP_RATE,
+                                             (ES9219Q_DOP_N_VOL_RAMP_RATE_VALUE |
+                                              ES9219Q_DOP_ENABLE |
+                                              ES9219Q_VOLUME_RATE), i2c);
+                        }
+                        krnl_ramp_events++;
+                    }
+                    c[i] <: krnl_ramp_events;
                 }
                 else if (cmd == AUDIOHW_CMD_VOL_REAPPLY)
                 {
@@ -1091,9 +1451,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                 else if (cmd == AUDIOHW_CMD_MUTE_RESYNC)
                 {
                     /* AudioHwConfig's unmute just overwrote reg 7; re-assert mute. */
-                    ES9219Q_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,
-                        (ES9219Q_FILTER_SHAPE | ES9219Q_BYPASS_OSF |
-                         (host_muted ? ES9219Q_MUTE : ES9219Q_UNMUTE)), i2c);
+                    csd_reg7_write(host_muted ? ES9219Q_MUTE : ES9219Q_UNMUTE, i2c);
                 }
                 else if (cmd == AUDIOHW_CMD_EXIT)
                 {
@@ -1109,32 +1467,63 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
              * task entry); act on the edge confirmed stable for the window. */
             case btn_up_stable => p_butt_up when pinsneq(btn_up_val) :> btn_up_val:
                 btn_up_stable = 0;
+                btn_pair_fsm_edge(&btn_pair, BTN_PAIR_UP);
                 btn_up_tmr :> btn_up_to;
                 btn_up_to += BTN_DEBOUNCE_TICKS;
                 break;
             case !btn_up_stable => btn_up_tmr when timerafter(btn_up_to) :> void:
                 btn_up_stable = 1;
-                if (btn_up_val == 1) {                  /* confirmed press */
-                    volBtnDb8 += VOL_BTN_STEP_DB8;      /* +1 dB */
-                    vol_clamp_button();
-                    debug_printf("BTN_UP btn88:%d\n", volBtnDb8);
-                    vol_apply_all(i2c);
+                p_butt_up :> btn_up_val;                    /* RE-SAMPLE pad */
+                {
+                    unsigned ev = btn_pair_fsm_stable(&btn_pair, BTN_PAIR_UP,
+                                                      btn_up_val);
+                    if (ev == BTN_PAIR_EV_STEP_UP) {        /* confirmed press */
+                        volBtnDb8 += VOL_BTN_STEP_DB8;      /* +1 dB */
+                        vol_clamp_button();
+                        debug_printf("BTN_UP btn88:%d\n", volBtnDb8);
+                        vol_apply_all(i2c);
+                    }
+                    if (btn_pair.hold_armed && !do_both) {  /* arm the 1 s hold */
+                        do_both = 1;
+                        btn_both_tmr :> btn_both_to;
+                        btn_both_to += BTN_HOLD_TICKS;
+                    }
                 }
                 break;
 
             case btn_dn_stable => p_butt_down when pinsneq(btn_dn_val) :> btn_dn_val:
                 btn_dn_stable = 0;
+                btn_pair_fsm_edge(&btn_pair, BTN_PAIR_DOWN);
                 btn_dn_tmr :> btn_dn_to;
                 btn_dn_to += BTN_DEBOUNCE_TICKS;
                 break;
             case !btn_dn_stable => btn_dn_tmr when timerafter(btn_dn_to) :> void:
                 btn_dn_stable = 1;
-                if (btn_dn_val == 1) {                  /* confirmed press */
-                    volBtnDb8 -= VOL_BTN_STEP_DB8;      /* -1 dB */
-                    vol_clamp_button();
-                    debug_printf("BTN_DOWN btn88:%d\n", volBtnDb8);
-                    vol_apply_all(i2c);
+                p_butt_down :> btn_dn_val;                  /* RE-SAMPLE pad */
+                {
+                    unsigned ev = btn_pair_fsm_stable(&btn_pair, BTN_PAIR_DOWN,
+                                                      btn_dn_val);
+                    if (ev == BTN_PAIR_EV_STEP_DOWN) {      /* confirmed press */
+                        volBtnDb8 -= VOL_BTN_STEP_DB8;      /* -1 dB */
+                        vol_clamp_button();
+                        debug_printf("BTN_DOWN btn88:%d\n", volBtnDb8);
+                        vol_apply_all(i2c);
+                    }
+                    if (btn_pair.hold_armed && !do_both) {
+                        do_both = 1;
+                        btn_both_tmr :> btn_both_to;
+                        btn_both_to += BTN_HOLD_TICKS;
+                    }
                 }
+                break;
+
+            /* 1 s of BOTH buttons: the FSM re-validates (pressed AND stable
+             * AND not fired yet) and decides; we only act. Re-arm after a
+             * mid-hold bounce happens through the window-expiry path above. */
+            case do_both => btn_both_tmr when timerafter(btn_both_to) :> void:
+                do_both = 0;
+                if (btn_pair_fsm_hold_expired(&btn_pair) == BTN_PAIR_EV_FILTER_TOGGLE)
+                    csd_filter_apply_toggle(i2c);
                 break;
         }
     }
@@ -1214,6 +1603,59 @@ static inline void DAC_PLL_REGWRITE(unsigned reg, unsigned val)
         uc_audiohw1 <: val;
         //debug_printf("PLL_WRITE\tAddr: 0x%x\t(%d)\tValue: 0x%x\n", reg, reg, val );
     }
+}
+
+/* Report the frame clock tile[1] has configured, so the tile[0] interlock
+ * decides on what the codec actually receives. */
+static inline void DAC_HWCFG_RATE(unsigned samFreq, unsigned forceLanded)
+{
+    /* A chanend cannot be initialised in a declaration in XC, so use the
+     * shared channel directly, as DAC_REGWRITE above does. The force flag
+     * travels with the frame clock: the OSF-grant interlock grants only for
+     * a family clock the rate force actually installed -- a 384 kHz HOST
+     * stream reaches 384000 without any resampling. */
+    unsafe {
+        uc_audiohw1 <: AUDIOHW_CMD_HWCFG_RATE;
+        uc_audiohw1 <: samFreq;
+        uc_audiohw1 <: forceLanded;
+    }
+}
+
+/* The persisted option, fetched from the tile that owns the flash store. One
+ * word, one round trip, taken at stream start -- never a bare read of the
+ * tile[0] static from here. */
+static inline unsigned DAC_TRIM_SRC_GET(void)
+{
+    unsigned v = 0u;
+    unsafe {
+        uc_audiohw1 <: AUDIOHW_CMD_TRIM_UPS_GET;
+        uc_audiohw1 :> v;
+    }
+    return v;
+}
+
+static inline unsigned DAC_UPS_SET(unsigned want, unsigned persist,
+                                   unsigned ovr8)
+{
+    /* ovr8 (2026-11-11): the OSF bypass is legal ONLY when the wire stream
+     * truly is 8x-oversampled data (ES9219 datasheet, Reg 7 BYPASS_OSF:
+     * PCM OSF-bypass mode means fs = frame-clock/8). At ratio 2 (192k host
+     * -> 384k wire) the bypass starves the modulators by 4x: the analog
+     * output is garbage, which is what poisoned the armed mic loopback
+     * (F-C). The tile[0] grant interlock takes this with famclk +
+     * force-landed. REVERT: drop the parameter and the interlock term. */
+    unsigned applied, samfreq, refusals;
+    unsafe {
+        uc_audiohw1 <: AUDIOHW_CMD_UPS_SET;
+        uc_audiohw1 <: want;
+        uc_audiohw1 <: persist;
+        uc_audiohw1 <: ovr8;
+        uc_audiohw1 :> applied;
+        uc_audiohw1 :> samfreq;
+        uc_audiohw1 :> refusals;
+    }
+    (void)samfreq; (void)refusals;
+    return applied;
 }
 
 static inline void DAC_REGWRITE(unsigned reg, unsigned val)
@@ -1640,6 +2082,22 @@ void csd_AudioHwInit(const csd_config_t &config)
 /* Configures the external audio hardware for the required sample frequency.
  * See gpio.h for I2C helper functions and gpio access
  */
+/* Read the XS3 local timer (10 ns ticks) from C. Needed because the `timer`
+ * type exists only in XC, and app C translation units cannot claim a timer
+ * resource and also never receive CSD_EXTRA_FLAGS. The upsampling block
+ * engine reads it twice per COMPUTE BLOCK (once per frame_advance host
+ * pairs) for its worst-burst witness -- cost irrelevant at that cadence. */
+extern /* the shim is called from C; give xcc a C-kind prototype */
+unsigned csd_src_now(void)
+{
+    timer t;
+    unsigned v;
+    t :> v;
+    return v;
+}
+
+void xua_csd_record_forced(unsigned samFreq, unsigned mClk);
+extern void xua_csd_set_fabric_force(unsigned hz);
 void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
                         unsigned sampRes_DAC, unsigned sampRes_ADC)
 {    
@@ -1652,6 +2110,68 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
      * runs. Writer: audiohub core; reader: tile[1] SCPI. */
     csd_mb_note_hwcfg(samFreq, mClk);
 #endif
+#ifdef CSD_SRC_EN
+    /* ---- internal rate force (owner directive 2026-11-07) ------------------
+     * With the option on, the DAC runs at the family output rate regardless of
+     * what the host is streaming. Nothing new is invented: this is the same
+     * pair the host-driven path already drives on every rate change --
+     * sw_pll_fixed_clock(mClk) plus the codec register script -- handed the
+     * family values instead. lib_i2s derives BCLK and LRCLK as dividers of the
+     * MCLK pin (i2s_frame_master_impl.h:17), so the whole I2S fabric follows
+     * the one number. Nothing starves: the upsampler emits `ratio` output
+     * frames per input frame, so 8x data at 384 kHz LRCLK comes from a 48 kHz
+     * stream, and the USB feedback endpoint still tells the host 48 kHz.
+     *
+     * Only family input rates force (48/96/192 -> 384k, 44.1/88.2/176.4 ->
+     * 352.8k). Any other rate leaves samFreq and mClk exactly as the host
+     * asked, so the path that passed the 24-bit/384 kHz suite stays bit-for-bit
+     * untouched, and an unknown rate is never silently retimed.
+     *
+     * Accepted side effect: MCLK feeds the whole I2S fabric, so the mic path is
+     * retimed too. The owner has closed the ADC ("forget adc0"). */
+    const unsigned host_hz = samFreq;
+    /* PER-STREAM MODE, no operator intent: this function IS the setup window
+     * (the audiohub loop is stopped here and re-runs it on every rate change).
+     * Any host rate with a family gets the family wire rate; ratio 1 (384k /
+     * 352.8k) stays native by construction. */
+    {
+        const unsigned fam0 = (dsdMode == 0u) ? csd_src_expected_out_hz(host_hz) : 0u;
+        csd_src_set_mode(fam0 != 0u);
+        /* CODEC GRANT belongs to setup, with the mode -- but it is LEGAL ONLY
+         * AT RATIO 8 (48k -> 384k). ES9219Q reg 7 BYPASS_OSF means "the input
+         * is external 8x data", so at ratio 4/2 the modulators are starved and
+         * the analog output goes silent (board.xc AUDIOHW_CMD_UPS_SET says it
+         * plainly; bench 2026-11-29: 192k with a blind grant measured -70 dBFS
+         * on the mic while the wire carried the tone). Ratios 4 and 2 run the
+         * engine with the codec's own OSF left ON, which is legal and audible. */
+        csd_src_set_enabled(fam0 != 0u && host_hz == 48000u);
+    }
+    /* Default: no fabric override. Cleared on every reconfiguration so a rate
+     * change that does NOT need the family rate can never inherit a stale wire
+     * rate from the previous stream. */
+    xua_csd_set_fabric_force(0u);
+    if (csd_src_get_mode() == CSD_SRC_MODE_SRC) {
+        const unsigned fam = csd_src_expected_out_hz(samFreq);
+        if (fam != 0u) {
+            samFreq = fam;                 /* what the codec and I2S see */
+            mClk    = 128u * fam;          /* 49.152 MHz or 45.1584 MHz  */
+            /* Publish what we FORCED, so DIAG:SRC:DIVider? can show it
+             * next to the curSamFreq/mClk/divide the audiohub actually
+             * programmed the ports with. The four-way config (codec 384k,
+             * ADC1 384k, USB out 48k, USB in 48k) is only real if BOTH agree;
+             * this is the only place that can reveal the split. */
+            xua_csd_record_forced(samFreq, mClk);
+            /* Publish the wire rate so the audiohub can re-clock the I2S
+             * fabric to it (see xua_csd_set_fabric_force in xua_audiohub.xc).
+             * Without this the ports keep the host rate and ADC1 never sees the
+             * wire. */
+            xua_csd_set_fabric_force(fam);
+        }
+    }
+#else
+    const unsigned host_hz = samFreq;      /* no option: host rate is the rate */
+#endif
+
 #ifdef CSD_IDLE_POWER
     /* The assistant on this tile needs the MCLK the last real configuration
      * used, to hand the codec boot script. It cannot read csd_dsp_get_rate()
@@ -1665,7 +2185,7 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
 #if PCM_DSP_EN
     /* DSP state re-seeds with the new rate family + stream DSD mode.
      * Called from the audiohub core -- same single writer as the frame hook. */
-    csd_dsp_set_rate(samFreq);
+    csd_dsp_set_rate(host_hz);   /* stage A runs at the STREAM rate, not the wire rate */
     csd_dsp_set_dsd(dsdMode);
     csd_dsp_preset_boot();     /* no-op unless -DCSD_DSP_PRESET_DEFAULT=n */
 #endif
@@ -1673,7 +2193,7 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
     /* Display: report the rate to the tile[0] LED state machine (bring-over
      * fd9242e). Replaces the dead AudioHwRemote_LED_Update colour ladder, whose
      * GPIO_WR output was commented out — one display arbiter, one writer. */
-    DAC_LED_RATE(samFreq, dsdMode);
+    DAC_LED_RATE(host_hz, dsdMode);   /* the display means what the host is playing */
     // delay_milliseconds(10);
     {
         unsigned regVal = 0;
@@ -1716,6 +2236,102 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
     DAC_REGWRITE(ES9219Q_MASTER_MODE_N_SYNC_CONFIG,
                  (unsigned char)(0x02u |
                      (((mClk == (128u * samFreq)) ? 0x10u : 0x00u))));
+
+    /* Report the frame clock we have actually configured, plus whether this
+     * configuration FORCED it (the family-rate force above, not the host).
+     * The upsampling option's interlock judges both -- what the codec really
+     * receives and whether that clock is ours (a 384 kHz host stream is
+     * not). */
+    DAC_HWCFG_RATE(samFreq, samFreq != host_hz ? 1u : 0u);
+
+#ifdef CSD_SRC_EN
+    /* Re-apply the persisted option at every rate change, because a rate change
+     * is exactly when the option becomes legal or illegal again. The codec
+     * replies with what it ACCEPTED; the audio path mirrors that reply, never
+     * the request, so the block engine can never be interpolating while the
+     * chip still has its own FIR engaged. persist=0: a rate change must not
+     * append a journal record.
+     *
+     * The engine learns the two rates that decide everything: the host rate
+     * (family decision, ratio, bank selection) and the wire rate this
+     * configuration actually installed (arming validation -- a wire rate
+     * outside the host's family disarms rather than running at a non-integer
+     * ratio). CSD_SRC_OUT_HZ remains available as a build-time PIN for bench
+     * work (force one family, refuse the other); it does not decide the
+     * normal case. */
+    csd_src_note_stream_rate(host_hz);
+    const unsigned src_fam = csd_src_expected_out_hz(host_hz);
+#  ifdef CSD_SRC_OUT_HZ
+    const unsigned src_wire = (src_fam == (unsigned)CSD_SRC_OUT_HZ) ? src_fam : 0u;
+#  else
+    const unsigned src_wire = src_fam;
+#  endif
+    csd_src_note_wire_rate(src_wire);
+    /* 2026-11-09, ratio 2 bring-up: a non-family configuration must not tear
+     * down a live family stream. Same reason as the rate refusal in
+     * csd_src_note_stream_rate: the 384 kHz microphone re-config arrives here
+     * with no direction flag, and used to run csd_src_set_enabled(0) +
+     * xua_csd_set_usb_ratio(1) under a playing 192 kHz stream (measured: ratio
+     * pinned to 1, mic at tone x 2, one wire slot per host frame). While the
+     * engine is armed, only a family input rate may change the codec grant or
+     * the pacer. */
+    if (src_fam != 0u || !csd_src_armed()) {
+        /* The codec OSF bypass belongs to the RESAMPLER client, and its
+         * tile[0] copy must follow the client in BOTH directions: mirror
+         * intent with a grant when the force is active, and explicitly
+         * REVOKE on the channel when it is not, so a codec-side grant can
+         * never outlive the client (a grant landing between an operator's
+         * STATe 0 write and this pass used to leave reg 7 bypassed with
+         * enabled reading 0 -- starved modulators, silence). The revoke
+         * sends persist=0 and touches neither the journal nor the
+         * operator-disable latch. */
+        /* GRANT/R EVOKE IS NOW UNCONDITIONAL (2026-11-29). Measured with the
+         * register-write log (DEBUG:DAC:LOG?): reg 7 was written 0xC8 -- OSF
+         * bypass SET -- on a NATIVE 384 kHz stream, and the previous else-branch
+         * had skipped the revoke because s_enabled was already 0 while the
+         * CODEC still held the bypass bit. The two disagreed, nothing ever
+         * cleared the bit, and every later stream played the documented
+         * "384 kHz silence". The codec bit is the truth of record: ask tile[0]
+         * on every configuration, in both directions. */
+        /* OSF BYPASS: NOT USED (measured 2026-11-29/30). With reg 7 bit 3 set
+         * the analog output is silent at every ratio -- including cases where
+         * the wire tap shows a full-scale tone and the engine runs at the right
+         * block rate -- and native 384 kHz plays only with the bit CLEAR. The
+         * chip therefore keeps its own oversampling filter, which the codec
+         * header calls the acoustically proven configuration.
+         *
+         * Also retired here: the unconditional revoke. csd_src_set_enabled(0)
+         * clears s_out_hz and sets s_bypass, which DISARMS the engine -- calling
+         * it on every configuration (the previous form of this block) is why a
+         * 48 kHz stream ran as passthrough with the resampler never engaging.
+         * Nothing grants and nothing revokes: the codec register is never
+         * touched from this path, and `enabled` stays 0 forever. */
+        (void)src_wire;
+    }
+    /* The wire is the pacer (owner directive 2026-11-08): tell the audiohub
+     * loop to consume one host pair every `ratio` LRCLK frames, so the engine
+     * emits 8x/4x/2x band-limited words at MCLK/128. Mirrors the codec's
+     * accepted reply, never the request: 1 unless the force actually landed. */
+    {
+        /* 2026-11-09: same guard -- a non-family re-config leaves the pacer
+         * alone while a family stream is armed. */
+        if (src_fam != 0u || !csd_src_armed())
+#ifdef CSD_SRC_ASYNC
+            /* PACER FOLLOWS THE MODE, NOT THE CODEC GRANT (2026-11-30).
+             * The grant is ratio-8-only and is refused at ratio 4/2, so keying
+             * the pacer to csd_src_is_enabled() pinned the ratio to 1 whenever
+             * the grant was absent -- measured: 48k stream, pacer 1, wire 384k,
+             * 60% zero slots and the tone 8x fast on the digital tap. The pacer
+             * must consume one host pair per `ratio` frames exactly when the
+             * engine owns the wire, which is the MODE. */
+            xua_csd_set_usb_ratio(csd_src_get_mode() == CSD_SRC_MODE_SRC
+                                  && src_wire != 0u
+                                  ? src_wire / host_hz : 1u);
+#else
+            (void)src_fam;
+#endif
+    }
+#endif
 
     /* ---- MCLK-change lock guard (owner directive 2026-11-06) -------------
      * Whenever the MCLK frequency changes, the codec must be checked for lock.

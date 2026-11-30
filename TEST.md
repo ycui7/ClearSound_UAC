@@ -721,7 +721,68 @@ holds the value it is given.
 - On image `.85` the header does not exist: `POWER:TIMEout?` answers
   `-113,'Undefined header'`.
 
-## 19. Current status (2026-11-06)
+## 19. Case 15 — Upsampling option: XMOS 8x with the codec's FIR bypassed
+
+**Asserts.** The option exists, defaults to off, survives a power cycle when set,
+and never engages unless the codec is genuinely being fed a 384 kHz or 352.8 kHz
+frame clock.
+
+**Build note.** The option is compiled in with `-DCSD_UPSAMPLE_EN=1`. Without it
+the rows do not exist. Filter math is qualified offline by
+`tools/dsp/xc_sim/run_sim_qualification.sh`, which must print `IDENTICAL` on both
+the host and the XS3 simulator.
+
+**Why one control.** Enabling is a single decision covering the interpolator and
+the ES9219Q's own oversampling FIR (reg 7 bit 3). 8x data with the chip FIR still
+engaged interpolates twice; the FIR bypassed without 8x data starves the
+modulators. Both produce silence or noise, so the pair cannot be set apart.
+
+**Steps.**
+1. `DIAG:UPSAMPLing:STATe?` at boot, before any command.
+2. `DIAG:UPSAMPLing:STATe 1` at 48 kHz, then `DIAG:UPSAMPLing:STATe?`.
+3. Set the host stream to 384 kHz, repeat step 2.
+4. Power-cycle, `DIAG:UPSAMPLing:STATe?`.
+
+**Reply shape.** `xmos_en,applied,frame_hz,codec_refusals,ups_refusals`. The
+reply is always the resulting state, never the request.
+
+**Pass criterion.**
+- Step 1: `0,0,<frame>,0,0` -- off, with the chip's built-in filter in circuit.
+- Step 2 (enable, before the stream restart): `applied=0` and `codec_refusals`
+  increments by one. This is the interlock working, not a failure: at a 48 kHz
+  frame clock the modulators would be starved by a factor of 8. After the stream
+  restart the same request must read `applied=1, frame_hz=384000`.
+- Step 4: the value set in the last successful `STATe 1` returns.
+- With the option off, the case-06 bit-perfect result must be unchanged, because
+  off means the shipped signal path is untouched.
+
+**Measured on the bench (revBB, image 781bca37, host stream held at 48 kHz).**
+Codec state read back over I2C, not taken from firmware:
+
+| option | `STATe?` | reg `0x07` | reg `0x0A` | reg `0x40` |
+|---|---|---|---|---|
+| off | `0,0,48000,0,0` | `0x00` (FIR in circuit) | `0x02` | `0x88` |
+| on  | `1,1,384000,1,0` | `0x08` (OSF bypassed) | `0x12` (128FS set) | `0x89` (lock bit up) |
+| off | `0,0,48000,1,0` | `0x00` | `0x02` | `0x88` |
+
+`applied=1` at `frame_hz=384000` with the host still at 48 kHz is the result:
+the frame clock the codec receives is set internally, the chip's own FIR comes
+out, and `128FS_MODE` follows from the `mClk == 128*fs` test.
+
+**Register reads must use the proven wire form** -- quoted base64 of the raw
+address byte (`REGister:READ? "AA=="` for reg 7). A plain `0x07` is rejected with
+`-101`, and a rejected reply base64-decodes to `b''`, which reads back as
+register value 0: a gate that cannot fail. See section 21.
+
+**Timing note.** Enabling lands at the NEXT stream start, because the force lives
+in `csd_AudioHwConfig`. The first attempt at a 48 kHz frame clock is counted as a
+refusal before the restart grants it, which is why `codec_refusals` reads 1
+after a successful enable.
+
+**Not yet run.** The power-cycle leg (step 4), and case 06 re-run with the option
+off to reconfirm the shipped path is untouched.
+
+## 20. Current status (2026-11-06)
 
 Measured on the bench. These are results, not intentions.
 
@@ -730,7 +791,7 @@ Measured on the bench. These are results, not intentions.
 - The only TODO is case 05 (DFU). It has never run: no `xdfu` and no
   `dfu-util` are installed, and no DFU command is recorded.
 - Case 06 measured `46,075,904/46,075,904 = 100.0000%` bit-exact. That number
-  is from the gate after the scoring fix described in section 20.
+  is from the gate after the scoring fix described in section 21.
 - Cases 11 and 14 passed, so that image answers `POWER:TIMEout?` and
   `DEBUG:LOOPback?`. Image `.85` rejects both with `-113`.
 
@@ -751,7 +812,7 @@ instrument.**
   and slips 0 at 600 MHz; case 06 PASS with 0 differing bits at 600 MHz; then
   re-measure 800 MHz for no regression.
 
-## 20. Known traps that have produced false results
+## 21. Known traps that have produced false results
 
 Each item below caused a wrong verdict on this bench. Check it before you
 believe a FAIL.
@@ -818,7 +879,7 @@ believe a FAIL.
   is `DACUAC20`; the debug image is `XMOSUAC20`. Matching one spelling made
   every gate of the other shape report "no DAC found".
 
-## 21. Open dependencies
+## 22. Open dependencies
 
 These are the reasons the remaining non-PASS results exist. They are work
 items, not verdicts.

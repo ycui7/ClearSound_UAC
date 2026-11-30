@@ -262,10 +262,21 @@ def pin_path():
         gen_off = (gen_mode == 0)
     except Exception:
         gen_off = False
-    scpi("DIAG:DSP:PRESet 0")
+    # 2026-11-10 (preset-2 proof, owner task): the DSP preset is normally
+    # pinned to 0 (bypass). Env CSD_PRESET=2 (set by scratch/run_gate_armed.py
+    # with CSD_PRESET) runs the SAME gate over the EQ engine path -- legitimate
+    # because the SHIPPED DEFAULT kernel is now the unity/identity section
+    # (b0=2^30, rest 0; owner design change 2026-11-10), so PRESet 2 with no
+    # coefficient writes must be the identity on the shipping image. Host-
+    # composed kernels are loaded over DIAG:DSP:COEFFicient (the former shelf
+    # or anything else); a non-unity kernel under CSD_PRESET=2 fails the gate
+    # -- by design. TEST1's all-zeros check and TEST2's zero-differing-bits
+    # bar are what PROVE that transparency, nothing here waives them.
+    want_preset = os.environ.get("CSD_PRESET", "0").strip() or "0"
+    scpi("DIAG:DSP:PRESet %s" % want_preset)
     p = scpi("DIAG:DSP:PRESet?")
-    log(f"  DIAG:DSP:PRESet?       : {p}")
-    dsp_off = p.strip().split(",")[0].strip() in ("0", "none", "NONE")
+    log(f"  DIAG:DSP:PRESet?       : {p}   (asked {want_preset})")
+    dsp_off = p.strip().split(",")[0].strip() == want_preset
     nvol, bad = set_host_volume_max()
     log(f"  ALSA Playback Volume   : set {nvol} controls to max; "
         f"non-max/muted left: {bad if bad else 'none'}")

@@ -18,10 +18,13 @@
 #include "scpi/scpi.h"
 #include "csd_diag.h"
 #include "csd_dsp.h"
+#include "csd_power_state.h"  /* csd_pw_host_frames: live-stream probe for
+                               * the kernel-update adoption wait */
 #include "csd_version.h"
 #include "csd_identity.h"
 #include "csd_gen.h"
 #include "csd_power.h"          /* POWER:TIMEout, owner case 14 */
+#include "csd_src_block.h"  /* DIAG:SRC, the DSP block engine behind it */
 /* L/R trim persistence (TODO 3) is reached through csd_diag.h's proxy calls,
  * never by including csd_trim_store.h: that header's entry points drive the
  * tile[0] SQI ports and may only be called by the tile[0] codec server. */
@@ -41,15 +44,37 @@
 #define CSD_IDN_FIRMWARE CSD_FW_VERSION
 
 /* ---- output plumbing -------------------------------------------------- */
-#define REPLY_MAX 320
+/* 2026-11-10: 320 -> 640 -> 1024 -> 32768. WHY the last step: the kernel
+ * container query (DIAG:DSP:COEFFicient?) must echo up to
+ * (12 + CSD_KERNEL_MAX_TAPS*4) bytes as base64 -- ~21.5 KB. A truncated
+ * kernel reply is CATASTROPHIC (it decodes as a plausible shorter kernel),
+ * so this cap is sized from the container, not from taste: it now equals
+ * the ring capacity minus framing. A reply that still cannot fit must fail
+ * LOUDLY at the handler (see coef_q's pre-flight), never truncate.
+ * REVERT history: 320 pre-2026-11-10, 640 for the INFO? tail, 1024 after. */
+#define REPLY_MAX 32768
+
+/* Receive side (csd_scpi_put's command buffer, see the parser section at
+ * the file bottom): the binding receive limit for a SET is THIS buffer --
+ * the MIDI path is event-at-a-time (csd_diag_midi.xc rx_event feeds
+ * csd_scpi_put byte by byte, no message cap) and libscpi lexes in place
+ * (parser.c assigns lex_state.buffer = the caller's buffer; its only
+ * internal fifo is the error queue). Sized so the largest container
+ * command fits in one message: header text + max_b64_chars (21872) plus
+ * full headroom. Overflow stays LOUD (csd_scpi_put rejects with -151), it
+ * never silently truncates. */
+#define INPUT_BUF_LEN 33792
 
 static unsigned reply_len;      /* bytes emitted by the current command */
 static unsigned reply_truncs;
 
 /* Reply ring, owned here (next to the parser) and pulled byte-by-byte by the
  * XC transport. Overflow drops and counts -- it never blocks, because the
- * consumer is a core that must keep answering the USB endpoint. */
-#define REPLY_BYTES 512
+ * consumer is a core that must keep answering the USB endpoint. Sized with
+ * REPLY_MAX above so a maximum-size kernel reply fits in one command
+ * (kernel staging on tile[1]: ring + input buffer + container staging; the
+ * audio path shares neither stack nor budget with them). */
+#define REPLY_BYTES 34816
 static unsigned char rbuf[REPLY_BYTES];
 static unsigned      rwr, rrd;
 static unsigned      reply_drops;
@@ -143,6 +168,22 @@ static unsigned fmt_u32_hex(uint32_t v, char *out, unsigned cap)
     while (n) out[i++] = tmp[--n];
     out[i] = 0;
     return i;
+}
+
+/* Signed decimal: one leading '-', magnitude via fmt_u32. The magnitude is
+ * negated in int64 before the cast so INT32_MIN survives (the vol_trim_q
+ * inline pattern, factored out for the two COEFFicient replies).
+ * NUL-terminates, returns the digit count, 0 if it would not fit. */
+static unsigned fmt_s32(int32_t v, char *out, unsigned cap)
+{
+    if (v < 0 && cap >= 2u) {
+        out[0] = '-';
+        unsigned n = fmt_u32((uint32_t)(-(int64_t)v), out + 1, cap - 1u);
+        if (n == 0) { out[0] = 0; return 0; }
+        out[1 + n] = 0;
+        return n + 1u;
+    }
+    return fmt_u32((uint32_t)v, out, cap);
 }
 
 /* ---- number parsing we own -------------------------------------------- */
@@ -386,6 +427,26 @@ static size_t b64_encode(const unsigned char *in, size_t n, char *out, size_t ca
  * checked would decode as a plausible-looking register map. */
 #define CSD_REG_MAX 64u
 
+/* FIR preset (owner request 2026-11-16). Reported from the tile[0] OWNER's
+ * state of record (s_filter_bits), NOT a codec read: the ES9219Q I2C read
+ * path on this board answers 0x00 for EVERY register -- CHIP_ID reads 0
+ * (measured 2026-11-16, both bench units) -- so any codec-read status was
+ * fiction, including the pre-funnel REGister:READ? "verifications".
+ * TOGgle rides the same command the two-button hold uses. */
+static SCPI_FPTR_CMD scpi_result_t q_filter_state(scpi_t *context)
+{
+    const char *s = (csd_diag_filter_state() == 6u) ? "HYBRID" : "LINEAR";
+    SCPI_ResultCharacters(context, s, strlen(s));
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t cmd_filter_toggle(scpi_t *context)
+{
+    (void) context;
+    csd_diag_filter_toggle();
+    return SCPI_RES_OK;
+}
+
 static SCPI_FPTR_CMD scpi_result_t reg_read_q(scpi_t *context)
 {
     char txt[4 * CSD_REG_MAX + 8];
@@ -469,6 +530,471 @@ static SCPI_FPTR_CMD scpi_result_t q_dsp(scpi_t *context)
  * workspace/csd-diag/native_scpi_harness.c (real libscpi + this file, host
  * build) -- not with the Python --sim backend, which is a second
  * implementation and agrees only with itself. */
+static SCPI_FPTR_CMD scpi_result_t set_dsp(scpi_t *context);   /* below */
+
+/* ---- DIAG:DSP:COEFFicient -- base64 kernel-container aperture ----------
+ * (2026-11-10 owner directives). THE BLOCK WRITE IS THE ONLY WRITE PATH.
+ * One command carries one whole kernel and applies it in ONE atomic
+ * adoption; there is no per-index decimal set and no five-comma form -- a
+ * caller cannot compose a kernel non-atomically (a half-loaded filter is
+ * worse than a refused one: reject, never truncate, never zero-pad).
+ *
+ * Container (inside base64, little-endian): header id:u32, taps:u32,
+ * width:u16, q_shift:u16 (12 bytes) + taps * width/8 coefficient bytes.
+ * Layout constants and every limit come from the target table in
+ * csd_dsp_bq.c through the getters -- FORMat?, the validator and the store
+ * cannot drift. A host that sees an unknown magic or version in the
+ * FORMat? reply must BAIL, not guess: never send what you cannot parse.
+ *
+ * Set:     DIAG:DSP:COEFFicient "<base64>"
+ *          REJECTED with -224 ILLEGAL_PARAMETER_VALUE, table untouched,
+ *          for: invalid base64, unpadded/garbage tail, trailing extra
+ *          parameters, header shorter than 12 bytes, unknown id, taps that
+ *          does not EQUAL the addressed target's capacity (biquad exactly
+ *          5; FIR exactly CSD_KERNEL_FIR_TAPS -- one tap short is refused
+ *          whole), width != 32, q != 30, or total decoded length !=
+ *          12 + taps*4.
+ * Query:   DIAG:DSP:COEFFicient?              -> the whole live container
+ *          as base64 (request-side truth, exactly like PRESet? reports the
+ *          posted request; task-applied truth is INFO? eq_kernel_src).
+ *          Pre-flight: if the encoded reply cannot fit the reply ring the
+ *          command FAILS LOUDLY (-200) and answers nothing -- a truncated
+ *          kernel would look like a valid shorter one.
+ *          DIAG:DSP:COEFFicient? <idx>        -> DEBUG/QUERY-ONLY per-word
+ *          decimal readback (kept for humans; there is no set form).
+ * Limits:  DIAG:DSP:COEFFicient:FORMat?       -> derived descriptor, magic
+ *          and version FIRST. A host can write a correct encoder from this
+ *          reply alone.
+ * Restore: DIAG:DSP:COEFFicient:DEFault  (no reply; errors via the queue)
+ *
+ * Every accepted write, the PRESet write, and :DEFault run the same
+ * sequence: codec soft-ramp DOWN (ES9219Q chip ramp, Reg 6 rate 0, Reg 7
+ * mute -- Reg 3/15/16 volume registers untouched, so the PREVIOUS level is
+ * what comes back), post the request, wait for the EQ task's one adoption
+ * (witness eq_cfg_adopt), soft-ramp UP. The EQ task itself runs
+ * pause/load/resume around every adoption (csd_dsp.xc); the software-LRCLK
+ * loop pays nothing.
+ *
+ * Patterns carry no parameter placeholders -- libscpi matches the pattern
+ * against the command HEADER only (see set_dsp's block note), and
+ * matchCommand fails a row whose pattern is exhausted while the header
+ * still has text, so the rows cannot shadow each other. */
+
+/* Kernel staging on tile[1], off any stack: receive payload and query
+ * payload (never simultaneously live -- the diagnostic thread is
+ * single-threaded). Sized to the contract maximum the validator accepts
+ * (FIR_TAPS == MAX_TAPS): kstage holds the largest legal decoded payload,
+ * kb64 its base64 echo (5,480 chars). aligned(4): coef words read as int32. */
+#define KSTAGE_BYTES (CSD_KERNEL_HDR_BYTES + CSD_KERNEL_MAX_TAPS * 4)
+/* Tail-most DP bucket with the kernel stores: at 1024 capacity these are
+ * ~9.5 KB of the diagnostic tile's data, and cold (one command at a time).
+ * Same layout-protection rule as csd_dsp_store.c -- see the comment there.
+ * kstage is sized to the WORST-CASE decoded size of a legal base64 length
+ * ((bytes+2)/3*3 = 4110 for the 4108-byte contract maximum): the pre-decode
+ * guard compares len/4*3 against sizeof kstage, and with the buffer at
+ * exactly KSTAGE_BYTES that guard rejected the contract's OWN largest legal
+ * container (4110 > 4108) -- measured on the bench, -224 with the table
+ * untouched. The validator still demands decoded length == 12 + taps*4
+ * exactly, so the slack bytes are unreachable. */
+static unsigned char kstage[(KSTAGE_BYTES + 2u) / 3u * 3u]
+    __attribute__((section(".dp.bss.large"), aligned(4)));
+static char kb64[(KSTAGE_BYTES + 2) / 3 * 4 + 8]
+    __attribute__((section(".dp.bss.large")));
+
+/* Witnesses (INFO? 91..94; unconditional definitions, the SCPI file does
+ * not receive CSD_EXTRA_FLAGS): task pause (csd_dsp.xc), adoption
+ * (csd_eq_ring.c), owner-side ramp counter mirrored from the tile[0] reply,
+ * adoption waits that timed out. */
+extern unsigned g_csd_eq_cfg_adopt;
+extern unsigned g_csd_eq_pause_events, g_csd_eq_pause_ticks_max;
+unsigned g_csd_krnl_ramp_events;
+unsigned g_csd_krnl_adopt_timeouts;
+
+/* Live-stream probe: is a host stream actually being delivered right now?
+ * Two independent per-frame counters, OR'd:
+ *   g_csd_ubm_calls  (csd_dsp.xc) -- one per UserBufferManagement call, i.e.
+ *                    once per frame at the stream rate, content-blind.
+ *   csd_pw_host_frames() (csd_power_state.c) -- one per host sample at the
+ *                    same hook entry, also content-blind (the NON-ZERO gate
+ *                    belongs to its sibling csd_pw_host_activity, NOT to this
+ *                    counter -- checked in the source, because the first
+ *                    version of this comment claimed the opposite).
+ * WHY two: each is compiled in under a different build flag (CSD_EQ_DIAG_WITNESS
+ * and CSD_IDLE_POWER). A liveness probe that vanishes with a diagnostic flag is
+ * a probe that silently reports "no stream" and skips the adoption wait -- the
+ * exact success-without-adoption failure this whole sequence exists to prevent.
+ * Neither costs anything here: both already run per frame on the audio core.
+ * A bounded spin is fine on this core -- it is the diagnostic thread, not the
+ * audio path -- and the loop only gates the adoption wait. */
+extern unsigned g_csd_ubm_calls;        /* unconditional global, csd_dsp.xc */
+extern unsigned g_csd_eq_stalls;        /* INFO? 105 (11.11.31 ring waits)  */
+extern unsigned g_csd_feed_writes;      /* INFO? field 98 (csd_dsp.xc feed) */
+extern unsigned csd_feed_owner;         /* INFO? field 99 (gate snapshot)   */
+static unsigned krnl_stream_live(void)
+{
+    const unsigned f0 = g_csd_ubm_calls;
+    const unsigned p0 = csd_pw_host_frames();
+    for (unsigned i = 0; i < 50000u; i++) {}
+    return g_csd_ubm_calls != f0 || csd_pw_host_frames() != p0;
+}
+
+/* The atomic update sequence (owner directive 2026-11-10): ramp down with
+ * the CHIP's own soft ramp (codec-server owner waits the ramp out), post
+ * the request, wait for the EQ task's single adoption when a stream is
+ * live, ramp back up. post() moves exactly one complete request.
+ *
+ * Returns 0 iff a LIVE stream did not observe the adoption (timeout): the
+ * codec is still ramped back up (audio must never be left muted by a failed
+ * write) but the caller must answer with an error -- a set-command that
+ * returns success while g_csd_eq_cfg_adopt never moved is the
+ * success-with-delta-adopt-0 lie the owner banned (2026-11-10). With no
+ * stream the EQ task has nothing to adopt (the engine is not engaged; the
+ * pending config is adopted at stream start and witnessed there), so the
+ * wait -- and the requirement -- apply only when live.
+ *
+ * CSD_KRNL_FORCE_ADOPT_TIMEOUT is a BENCH-ONLY define (never in a shipping
+ * build; build_tree.sh does not pass it): it collapses the wait bound to one
+ * iteration so the adoption can never be observed. That is the only way to
+ * prove the -300 path is live code rather than a comment, and to prove the
+ * codec is NOT left muted when it fires. */
+#ifdef CSD_KRNL_FORCE_ADOPT_TIMEOUT
+#define KRNL_ADOPT_SPIN 1u
+#else
+#define KRNL_ADOPT_SPIN 4000000u
+#endif
+static int krnl_update_seq(void (*post)(void *), void *arg)
+{
+    g_csd_krnl_ramp_events = csd_diag_krnl_seq(0u);
+    const unsigned a0 = g_csd_eq_cfg_adopt;
+    post(arg);
+    int ok = 1;
+    if (krnl_stream_live()) {
+        for (unsigned i = 0; i < KRNL_ADOPT_SPIN && g_csd_eq_cfg_adopt == a0; i++) {}
+        if (g_csd_eq_cfg_adopt == a0) { g_csd_krnl_adopt_timeouts++; ok = 0; }
+    }
+    g_csd_krnl_ramp_events = csd_diag_krnl_seq(1u);   /* never leave muted */
+    return ok;
+}
+
+/* Two SCPI codes this file owns (2026-11-10). They are numeric because
+ * libscpi's FULL error table is compiled out here: scpi_user_config.h pins
+ * USE_FULL_ERROR_LIST to 0 (the XE rows cost flash), and the XE enumerators
+ * -- SCPI_ERROR_DATA_OUT_OF_RANGE, SCPI_ERROR_DEVICE_ERROR -- are generated
+ * only from that table, so naming them is a compile error (measured:
+ * "use of undeclared identifier 'SCPI_ERROR_DEVICE_ERROR'"). The codes are
+ * from the SCPI/IEEE 488.2 set, so they are stable regardless of the table,
+ * and libscpi still maps them to the right *ESR bits (-200..-299 -> EER,
+ * -300..-399 -> DER). Their Translate() text is "Unknown error" with the
+ * table trimmed, which is exactly why both are documented in
+ * DIAG:DSP:COEFFicient:FORMat? and in docs, and why the codes -- not the
+ * text -- are the contract.
+ *   -222 Data out of range: a well-formed kernel that is longer than the
+ *      measured per-rate ceiling -- valid container, wrong rate. Shorten it
+ *      or lower the sample rate (see csd_dsp_kernel_rate_limit).
+ *   -300 Device-specific error: the request ran but the device could not
+ *      complete it -- here, a live stream never observed the kernel adoption
+ *      (kernel_gate_runner / t2_write_matrix read eq_krnl_adopt_timeouts to
+ *      confirm it). NOT libscpi's -200 EXECUTION_ERROR, which this file
+ *      already uses for reply-size refusals: two failures must not share one
+ *      code. */
+#define CSD_ERR_DATA_OUT_OF_RANGE   (-222)
+#define CSD_ERR_ADOPT_TIMEOUT       (-300)
+
+static unsigned le32_at(const unsigned char *b)
+{
+    return (unsigned)b[0] | ((unsigned)b[1] << 8) |
+           ((unsigned)b[2] << 16) | ((unsigned)b[3] << 24);
+}
+static unsigned le16_at(const unsigned char *b)
+{
+    return (unsigned)b[0] | ((unsigned)b[1] << 8);
+}
+
+struct kernel_post { unsigned id; unsigned taps; };
+static void kernel_post_cb(void *a)
+{
+    struct kernel_post *k = (struct kernel_post *)a;
+    csd_dsp_kernel_publish(k->id, k->taps,
+                           (const int32_t *)(const void *)(kstage + CSD_KERNEL_HDR_BYTES));
+}
+
+static SCPI_FPTR_CMD scpi_result_t coef_set(scpi_t *context)
+{
+    const char *p;
+    size_t len;
+
+    if (!SCPI_ParamCharacters(context, &p, &len, TRUE)) return SCPI_RES_ERR;
+    /* Exactly one parameter: a trailing second parameter is -224, not a
+     * hint. (The libscpi lexer DROPS a space-separated second parameter
+     * before the callback runs -- documented on this device -- so comma
+     * junk is what actually reaches here; both ways end in rejection.) */
+    {
+        char junk[8];
+        if (param_text(context, junk, sizeof junk, FALSE)) {
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            return SCPI_RES_ERR;
+        }
+    }
+    if (len == 0 || (len % 4u) != 0u || len / 4u * 3u > sizeof kstage) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    const int n = b64_decode(p, len, kstage, sizeof kstage);
+    if (n < (int)CSD_KERNEL_HDR_BYTES) {       /* bad base64 or short header */
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    const unsigned id    = le32_at(kstage);
+    const unsigned taps  = le32_at(kstage + 4);
+    const unsigned width = le16_at(kstage + 8);
+    const unsigned q     = le16_at(kstage + 10);
+    const unsigned cap   = csd_dsp_kernel_max_taps_for(id);
+    if (cap == 0u || taps == 0u || taps > cap ||
+        (id == CSD_KERNEL_ID_BIQUAD && taps != 5u) ||   /* structural: 5 words */
+        width != CSD_KERNEL_WIDTH_BITS || q != CSD_KERNEL_Q_SHIFT ||
+        (unsigned)n != CSD_KERNEL_HDR_BYTES + taps * 4u) {
+        /* unknown target, no coefficients, a container larger than the
+         * physical store, wrong width or q, or a length that disagrees with
+         * the header. taps == 0 and taps > cap are load-bearing (2026-11-10):
+         * the store used to accept 1..cap here and then
+         * csd_dsp_bq_config silently refused adoption (it required
+         * tp == max_taps_for(id)) -- a SHORT container was a
+         * success-with-delta-adopt-0 lie. Both gates now run the SAME
+         * predicate, csd_dsp_kernel_taps_legal(), so no container can be
+         * accepted here and refused there; the rejection below stays loud with
+         * -224 and the table stays byte-identical. */
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    if (!csd_dsp_kernel_taps_legal(id, taps)) {
+        /* Well-formed, but longer than the CURRENT stream rate can compute:
+         * the measured per-rate ceiling (csd_dsp.h) is below the physical
+         * capacity. Distinct from -224 on purpose -- a host that gets -222 has
+         * a valid container and must either shorten it or lower the sample
+         * rate; FORMat? names the limit and the rate it belongs to. */
+        SCPI_ErrorPush(context, CSD_ERR_DATA_OUT_OF_RANGE);
+        return SCPI_RES_ERR;
+    }
+    struct kernel_post kp = { id, taps };
+    if (!krnl_update_seq(kernel_post_cb, &kp)) {
+        /* A live stream never saw the adoption: report it, do not let the
+         * silent-success contract hide an unapplied kernel. */
+        SCPI_ErrorPush(context, CSD_ERR_ADOPT_TIMEOUT);
+        return SCPI_RES_ERR;
+    }
+    return SCPI_RES_OK;   /* silent by contract; readback confirms */
+}
+
+static SCPI_FPTR_CMD scpi_result_t coef_q(scpi_t *context)
+{
+    /* Indexed debug/query-only form first: COEFFicient? <idx>. */
+    char txt[16];
+    if (param_text(context, txt, sizeof txt, FALSE)) {
+        uint32_t idx;
+        if (!parse_num(txt, strlen(txt), &idx)) {
+            /* same contract as PRESet: a non-numeric index is a refused
+             * value (-224), not a transport fault. */
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            return SCPI_RES_ERR;
+        }
+        if (idx >= csd_dsp_kernel_request_taps()) {
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            return SCPI_RES_ERR;
+        }
+        char buf[16];
+        unsigned n = fmt_s32(csd_dsp_bq_coef_read(idx), buf, sizeof buf);
+        if (n == 0) { SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                      return SCPI_RES_ERR; }
+        SCPI_ResultCharacters(context, buf, n);
+        return SCPI_RES_OK;
+    }
+
+    /* Whole-kernel container query: header + request-side coefficients. */
+    const unsigned en   = csd_dsp_kernel_request_en();
+    const unsigned id   = csd_dsp_kernel_request_id();
+    const unsigned taps = csd_dsp_kernel_request_taps();
+    if (taps > CSD_KERNEL_MAX_TAPS) {          /* cannot happen; belt */
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    /* Build the payload in the staging buffer, then encode. */
+    unsigned char *h = kstage;
+    h[0] = (unsigned char)id;        h[1] = (unsigned char)(id >> 8);
+    h[2] = (unsigned char)(id >> 16); h[3] = (unsigned char)(id >> 24);
+    h[4] = (unsigned char)taps;      h[5] = (unsigned char)(taps >> 8);
+    h[6] = (unsigned char)(taps >> 16); h[7] = (unsigned char)(taps >> 24);
+    h[8] = (unsigned char)CSD_KERNEL_WIDTH_BITS; h[9] = 0;
+    h[10] = (unsigned char)CSD_KERNEL_Q_SHIFT;   h[11] = 0;
+    int32_t *w = (int32_t *)(void *)(kstage + CSD_KERNEL_HDR_BYTES);
+    for (unsigned i = 0; i < taps; i++) w[i] = csd_dsp_bq_coef_read(i);
+    (void)en;                                   /* readback already defaults-aware */
+    const unsigned total = CSD_KERNEL_HDR_BYTES + taps * 4u;
+    const size_t need = ((total + 2u) / 3u) * 4u;
+    /* LOUD failure, never a truncated kernel reply: an echo that decodes
+     * as a shorter kernel is worse than no answer. */
+    if (need > sizeof kb64 || need > (size_t)REPLY_MAX - 8u ||
+        need > (size_t)REPLY_BYTES - 16u) {
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    const size_t len = b64_encode(kstage, total, kb64, sizeof kb64);
+    if (len == 0) { SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                    return SCPI_RES_ERR; }
+    SCPI_ResultCharacters(context, kb64, (int)len);
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t coef_format_q(scpi_t *context)
+{
+    /* Derived ONLY from the target table and the buffer constants the
+     * parser itself checks -- a host can size its encoder from this reply
+     * alone. Magic + version FIRST. KERN2: container with in-payload
+     * header (KERN1's fixed 5-int32 shape was retired same day; a host
+     * that sees anything else must bail, not guess). */
+    static const char pre1[] = "KERN2,1,base64,le,int32,signed,unit=taps,"
+                               "header=id:u32,taps:u32,width:u16,q:u16,"
+                               "max_taps=";
+    static const char mid1[] = ",container_taps=";
+    static const char mid2[] = ",max_payload_bytes=";
+    static const char mid3[] = ",max_b64_chars=";
+    static const char mid4[] = ",targets=1:biquad:5|2:fir:";
+    static const char mid5[] = ",recv_cmd_limit=";
+    static const char mid6[] = ",reply_limit=";
+    /* Per-rate ceiling (2026-11-10): what the aperture will ACCEPT for the
+     * rate the stream is running at now, which rate that is, and the whole
+     * measured tier table. ';' inside the table so a comma-splitting host
+     * parser still sees one descriptor field per key. */
+    static const char mid7[] = ",fir_taps_allowed=";
+    static const char mid8[] = ",rate_hz=";
+    static const char mid9[] = ",fir_taps_by_rate=48000:";
+    static const char midA[] = "|96000:";
+    static const char midB[] = "|192000:";
+    static const char midC[] = "|384000:";
+    static char out[400];
+    unsigned o = 0;
+    const unsigned fir   = csd_dsp_kernel_max_taps_for(CSD_KERNEL_ID_FIR);
+    const unsigned cont  = csd_dsp_kernel_container_max_taps();
+    const unsigned payld = CSD_KERNEL_HDR_BYTES + fir * 4u;
+    const unsigned b64c  = ((payld + 2u) / 3u) * 4u;
+    unsigned n;
+#define KAPP(s) do { for (const char *q_ = (s); *q_; q_++) out[o++] = *q_; } while (0)
+#define KNUM(v) do { n = fmt_u32((v), out + o, sizeof out - o - 1u); o += n; } while (0)
+    KAPP(pre1); KNUM(fir);
+    KAPP(mid1); KNUM(cont);
+    KAPP(mid2); KNUM(payld);
+    KAPP(mid3); KNUM(b64c);
+    KAPP(mid4); KNUM(fir);
+    KAPP(mid5); KNUM(INPUT_BUF_LEN - 1u);
+    KAPP(mid6); KNUM(REPLY_MAX);
+    KAPP(mid7); KNUM(csd_dsp_kernel_rate_limit(CSD_KERNEL_ID_FIR));
+    KAPP(mid8); KNUM(csd_dsp_kernel_rate_limit_rate_hz());
+    KAPP(mid9); KNUM(CSD_KERNEL_FIR_TAPS_AT_48);
+    KAPP(midA); KNUM(CSD_KERNEL_FIR_TAPS_AT_96);
+    KAPP(midB); KNUM(CSD_KERNEL_FIR_TAPS_AT_192);
+    KAPP(midC); KNUM(CSD_KERNEL_FIR_TAPS_AT_384);
+#undef KAPP
+#undef KNUM
+    out[o] = 0;
+    SCPI_ResultCharacters(context, out, (int)o);
+    return SCPI_RES_OK;
+}
+
+static void def_post(void *a) { (void)a; csd_dsp_bq_coef_restore(); }
+
+/* ---- DEBUG:DSP:CLEAR -- witness window control (2026-11-10) --------------
+ * The per-frame tick witnesses are MAXES since boot, so a per-configuration
+ * measurement of eq_ticks_max is impossible without a reset: measured the
+ * scalar FIR at 16..256 taps across four host rates, every reading after the
+ * first would have been the maximum of everything run before it. This clears
+ * the level-type witnesses (maxes, high waters) and answers with the value it
+ * replaced, so the clear is VERIFIED by the reply rather than assumed. The
+ * cumulative counters (frames, adopts, calls) are left alone -- callers take
+ * deltas of those, which is what an absolute counter is for.
+ * REVERT: delete this handler and its row; the tap table then has no
+ * per-configuration evidence behind it. */
+static SCPI_FPTR_CMD scpi_result_t dsp_clear(scpi_t *context)
+{
+    extern unsigned g_csd_eq_ticks_max, g_csd_eq_pause_ticks_max;
+    extern unsigned g_csd_eq_occ_high, g_csd_eq_underrun, g_csd_eq_overrun;
+    extern unsigned g_csd_lrclk_ts_min, g_csd_lrclk_ts_max;
+    char buf[32];
+    const unsigned pt = g_csd_eq_ticks_max, pp = g_csd_eq_pause_ticks_max;
+    g_csd_eq_ticks_max = 0u;
+    g_csd_eq_pause_ticks_max = 0u;
+    g_csd_eq_occ_high = 0u;
+    g_csd_eq_underrun = 0u;
+    g_csd_eq_overrun = 0u;
+    g_csd_lrclk_ts_min = 0xFFFFFFFFu;
+    g_csd_lrclk_ts_max = 0u;
+    const int n = snprintf(buf, sizeof buf, "%u,%u", pt, pp);
+    if (n > 0) SCPI_ResultCharacters(context, buf, (int)(n < (int)sizeof buf ? n : sizeof buf - 1));
+    return SCPI_RES_OK;
+}
+
+/* ---- DEBUG:REPLY? -- the transport's own loss counters (2026-11-10) ------
+ * WHY: a DIAG:SRC:INFO? came back with 83 of 95 fields while every
+ * witness delta computed from it was garbage. The client, the format string
+ * and the ring had to be told apart, and only the device's own counters can
+ * do it: reply_drops counts bytes the producer threw away because the ring
+ * was full (device-side loss), reply_truncs counts replies capped by
+ * REPLY_MAX. Both zero across a short reply means the bytes left the device
+ * whole and the loss is downstream -- which is what the bench measured.
+ * REVERT: delete this handler and its row. */
+/* REVERT(dp182): INFOLEN? -- snprintf bookkeeping for the INFO? reply.
+ * WHY: device emits 134 of 147 compiled fields; need the raw snprintf return
+ * values (wanted-bytes, not written-bytes) and the final n handed to
+ * SCPI_ResultCharacters to tell format truncation from transport truncation. */
+static unsigned g_csd_infolen_n1, g_csd_infolen_n2, g_csd_infolen_final;
+static SCPI_FPTR_CMD infolen_q(scpi_t *context)
+{
+    char b[48];
+    unsigned k = (unsigned)snprintf(b, sizeof b, "%u,%u,%u",
+                    g_csd_infolen_n1, g_csd_infolen_n2, g_csd_infolen_final);
+    SCPI_ResultCharacters(context, b, (int)k);
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t reply_stats_q(scpi_t *context)
+{
+    char buf[64];
+    const unsigned n = snprintf(buf, sizeof buf, "%u,%u,%u,%u",
+                                reply_len, reply_drops, reply_truncs,
+                                (unsigned)(rwr != rrd));
+    if (n > 0) {
+        SCPI_ResultCharacters(context, buf, (int)(n < sizeof buf ? n : sizeof buf - 1));
+    }
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t coef_default(scpi_t *context)
+{
+    if (!krnl_update_seq(def_post, 0)) {   /* SHIPPED DEFAULT: unity, not
+                                              the shelf */
+        SCPI_ErrorPush(context, CSD_ERR_ADOPT_TIMEOUT);
+        return SCPI_RES_ERR;
+    }
+    return SCPI_RES_OK;
+}
+
+/* DIAG:DSP:PRESet <n> -- the set half, routed through the SAME
+ * soft-ramp/pause/load/adopt/restore sequence as the kernel block write
+ * (owner directive 2026-11-10: mid-stream configuration changes must be
+ * safe, and the PRESet adoption is the path that demonstrably corrupted).
+ * The query half stays q_dsp(), registered as its own entry: libscpi
+ * matches a pattern against the command HEADER only, and a bare pattern
+ * does not match the '?' form (see the block note above). */
+struct preset_post { unsigned v; };
+static void preset_post_cb(void *a)
+{
+    struct preset_post *p = (struct preset_post *)a;
+    csd_dsp_set_preset(p->v);
+    /* Volatility contract (2026-11-10): any PRESet write returns the engine
+     * to the SHIPPED DEFAULT kernel -- unity/identity, not any loaded
+     * kernel -- so a tester-composed kernel can never survive into a preset
+     * change. See the aperture block in csd_dsp_bq.c. */
+    csd_dsp_bq_coef_restore();
+}
+
 static SCPI_FPTR_CMD scpi_result_t set_dsp(scpi_t *context)
 {
     char txt[16];
@@ -476,17 +1002,34 @@ static SCPI_FPTR_CMD scpi_result_t set_dsp(scpi_t *context)
 
     if (!param_text(context, txt, sizeof txt, TRUE)) return SCPI_RES_ERR;
     if (!parse_num(txt, strlen(txt), &v)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_INVALID_STRING_DATA);
+        /* Contract (2026-11-10): a non-numeric parameter is -224
+         * ILLEGAL_PARAMETER_VALUE, the same code the container validator
+         * uses for malformed input -- not libscpi's default -151/-104
+         * "invalid string data". A typo'd PRESet is a refused value. */
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    /* 0 OFF (byte-exact), 1 delay-only, 2 bass shelf -- see csd_dsp.h. The
+    /* 0 OFF (byte-exact), 1 delay-only, 2 EQ -- see csd_dsp.h. The
      * upper bound matters: csd_dsp_set_preset() treats any value >= 2 as
-     * "FIR preset", so a typo'd 7 would silently select the shelf. */
+     * "FIR preset", so a typo'd 7 would silently select a kernel. */
     if (v > 2u) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    csd_dsp_set_preset((unsigned)v);
+#if defined(CSD_RELEASE) && CSD_RELEASE
+    /* RELEASE image: the DSP path is pinned (preset 0, engine unarmed in
+     * csd_src_block.c / csd_dsp.xc), so there is nothing to install a preset
+     * into. The command is ACCEPTED -- a host script must not have to know
+     * the build -- and discarded; DIAG:DSP:PRESet? keeps answering 0, which
+     * is the truth here. Nothing else in the DSP's own code is stubbed: its
+     * per-frame body is the certified byte-exact bypass. */
+    return SCPI_RES_OK;
+#endif
+    struct preset_post pp = { v };
+    if (!krnl_update_seq(preset_post_cb, &pp)) {
+        SCPI_ErrorPush(context, CSD_ERR_ADOPT_TIMEOUT);
+        return SCPI_RES_ERR;
+    }
     return SCPI_RES_OK;
 }
 
@@ -1419,7 +1962,7 @@ static SCPI_FPTR_CMD scpi_result_t vol_trim_reset(scpi_t *context)
  * reason: they are C statics in a C translation unit, not XC objects. */
 static SCPI_FPTR_CMD scpi_result_t vol_trim_status_q(scpi_t *context)
 {
-    char buf[96];
+    char buf[512];
     unsigned len = 0;
     /* 11 words: the original seven plus the four record-version counters added
      * with the versioned store (7 checksum rejects, 8 unusable version,
@@ -1648,133 +2191,9 @@ static SCPI_FPTR_CMD scpi_result_t diag_i2s_clear(scpi_t *context)
 }
 #endif /* !SPECIALTYCIRCUITS_RELEASE (part 1: MIXer/DIAG:I2S probes) */
 
-/* The loopback tap is a RIG INSTRUMENT and is compiled outside the release
- * gate: bit-exactness at 384 kHz has to be certified against the
- * release-optimised code that ships, and the debug image measured 58% of LRCLK
- * deltas missing their 32-BCLK budget, so it cannot certify timing at all.
- * Gated on CSD_LOOPBACK_TAP alone -- opted into by name, never automatic.
- * DEBUG:I2S? deliberately does NOT escape with it: its producer
+/* DEBUG:I2S? deliberately does NOT escape the release gate: its producer
  * csd_mb_note_i2s_delta is an empty stub in release builds, so the counter
  * would read a clean 0% bad. A number that lies is worse than no number. */
-#ifdef CSD_LOOPBACK_TAP
-/* DEBUG:LOOPback? -> enable,tx_frames
- * DEBUG:LOOPback <0|1>
- * DEBUG:LOOPback:CLEAR -> re-zero the frame counter, keep the arm state
- *
- * Arms the DAC->ADC loopback tap (contract in csd_gen.h). The rig arms,
- * streams the golden 384k/24-bit stimulus, records the capture stream and
- * compares; the counter here is the device-side witness that the tap really
- * ran -- a capture that matches a tap which never executed is the rig
- * echoing itself, so the rig REQUIRES tx_frames to have advanced across the
- * run, not just that bytes matched.
- *
- * Registered under CSD_LOOPBACK_TAP rather than the release gate: the tap is
- * never compiled into a shipping image at all, so the rows cannot leak into
- * one; and a validation build must be able to arm the tap whichever build
- * flavour (debug or release) it was built as, because the both-builds rule
- * applies to this gate too.
- */
-static SCPI_FPTR_CMD scpi_result_t loop_q(scpi_t *context)
-{
-    char buf[2 * 10 + 2];
-    unsigned en = 0, fr = 0, len = 0;
-    csd_mb_loop_get(&en, &fr);
-    const unsigned v[2] = { en, fr };
-    for (unsigned i = 0; i < 2u; i++) {
-        if (i) buf[len++] = ',';
-        unsigned n = fmt_u32(v[i], buf + len, (unsigned)sizeof buf - len);
-        if (n == 0) {
-            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-            return SCPI_RES_ERR;
-        }
-        len += n;
-    }
-    SCPI_ResultCharacters(context, buf, len);
-    return SCPI_RES_OK;
-}
-
-/* DEBUG:LOOPback:INDEX? -> put_ch[0..3], take_ch[0..3], site0[0..3],
- * site1[0..3], build
- *
- * WHY THIS EXISTS. The tap writes tx[put_index] and reads tx[take_index], and
- * both sides derive their index from source that LOOKS right -- TX uses
- * frameCount+i at its write, RX uses the matching ((frameCount-2)&(per-1))+i
- * -- yet on hardware both captured channels return host R's word and host L
- * never appears, so at least one of those four indices is not what the source
- * says. Nothing in the capture stream can reveal which: a word alone carries no
- * record of the slot it was stored in. Reading the indices out of the device is
- * the only observation that separates "TX stored both channels into one slot"
- * from "RX asked for the wrong slot" from "the half-frame that injects L is not
- * compiled at all" -- and with AUD_TO_USB_RATIO==1 those three need different
- * fixes.
- *
- * site0/site1 are the two TX call sites (first and second half-frame). If only
- * one of them ever counts, only one channel is sampled and the other channel's
- * tx slot is whatever the previous frame left there -- which would reproduce
- * the collapse exactly.
- *
- * 'build' is CSD_LOOPBACK_TAP_BUILD (the tap's source revision), printed so a
- * rig can prove which tap it measured. A stale .xe answering with the OLD
- * row set is otherwise indistinguishable from a fresh one.
- */
-static SCPI_FPTR_CMD scpi_result_t loop_index_q(scpi_t *context)
-{
-    unsigned put_ch[4] = {0}, take_ch[4] = {0}, s0[4] = {0}, s1[4] = {0};
-    unsigned site_word[2] = {0}, tx[2] = {0};
-    csd_mb_loop_get_index(put_ch, take_ch, s0, s1);
-    csd_mb_loop_get_words(site_word, tx);
-    char buf[21 * 10 + 21];
-    unsigned len = 0;
-    const unsigned v[21] = { put_ch[0], put_ch[1], put_ch[2], put_ch[3],
-                             take_ch[0], take_ch[1], take_ch[2], take_ch[3],
-                             s0[0], s0[1], s0[2], s0[3],
-                             s1[0], s1[1], s1[2], s1[3],
-                             (unsigned)CSD_LOOPBACK_TAP_BUILD,
-                             /* 17..20: the WORDS. Counters prove the sites run
-                              * and with which index; they cannot show what the
-                              * site carried. With a constant per-channel
-                              * stimulus these four settle in one read whether
-                              * host L ever reaches samplesOut[0]. */
-                             site_word[0], site_word[1], tx[0], tx[1] };
-    for (unsigned i = 0; i < 21u; i++) {
-        if (i) buf[len++] = ',';
-        unsigned n = fmt_u32(v[i], buf + len, (unsigned)sizeof buf - len);
-        if (n == 0) {
-            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-            return SCPI_RES_ERR;
-        }
-        len += n;
-    }
-    SCPI_ResultCharacters(context, buf, len);
-    return SCPI_RES_OK;
-}
-
-static SCPI_FPTR_CMD scpi_result_t loop_set(scpi_t *context)
-{
-    const char *why = "";
-    uint32_t enable = 0;
-    if (!gen_u32(context, "enable", &enable, 0u, 1u, &why)) {
-        /* SCPI_ErrorPush, not SCPI_ErrorPushFormat: the latter is not in the
-         * libscpi build we link, and the mistake only surfaces at xmap -- the
-         * compiler never sees a declaration problem for an extern it trusts. */
-        (void)why;
-        SCPI_ErrorPush(context, SCPI_ERROR_DATA_TYPE_ERROR);
-        return SCPI_RES_ERR;
-    }
-    csd_mb_loop_set_enable(enable);
-    return SCPI_RES_OK;
-}
-
-static SCPI_FPTR_CMD scpi_result_t loop_clear(scpi_t *context)
-{
-    (void)context;
-    /* Re-arm with the same state: set_enable(1) zeroes payload + counter and
-     * leaves the tap armed, which is exactly what a rig wants between runs --
-     * no second command to race with. */
-    csd_mb_loop_set_enable(1u);
-    return SCPI_RES_OK;
-}
-#endif /* CSD_LOOPBACK_TAP */
 
 #ifndef SPECIALTYCIRCUITS_RELEASE   /* reopened: the remainder of the debug
                                      * block stays release-gated exactly as
@@ -1841,6 +2260,1135 @@ static SCPI_FPTR_CMD scpi_result_t gen_reject_q(scpi_t *context)
 
 #endif /* !SPECIALTYCIRCUITS_RELEASE: MIXer counters, DIAG:I2S, probes */
 
+/* ---- DIAG:SRC -- XMOS 8x upsampling + ES9219Q internal FIR bypass --
+ *
+ * ONE control, not two. Enabling the chip's OSF bypass without feeding it 8x
+ * data starves the modulators, and feeding it 8x data with its FIR still
+ * engaged interpolates twice; both are silence or noise rather than a subtle
+ * artefact, so the pair is settable only together (es9219q.h, datasheet v1.3
+ * Table 3 p13 and p22).
+ *
+ * DEFAULT OFF: the built-in filter is the acoustically proven path.
+ *
+ * The reply is always the resulting state, not the request: "applied" is 0
+ * when the codec is not actually being fed a 384 kHz or 352.8 kHz frame clock,
+ * which is the case until the I2S output clock is decoupled from the USB
+ * stream rate. A silent refusal would be the worst possible failure here.
+ *
+ * Rows live outside the release gate on purpose: this is a product control. */
+static void src_reply(scpi_t *context)
+{
+    unsigned ap = 0u, sf = 0u, rf = 0u;
+    csd_diag_src_get(&ap, &sf, &rf);
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "%u,%u,%u,%u,%u",
+                     csd_src_is_enabled(), ap, sf, rf, csd_src_diag_refusals());
+    if (n > 0) SCPI_ResultCharacters(context, buf, n);
+}
+
+static SCPI_FPTR_CMD scpi_result_t src_q(scpi_t *context)
+{
+    src_reply(context);
+    return SCPI_RES_OK;
+}
+
+/* 2026-11-09, ratio 2 bring-up: read-only truth table for the upsampler.
+ * WHY: DIAG:SRC:STATe? reports the CODEC's OSF grant as field 2, so it
+ * cannot distinguish 'interpolator armed and pacing' from 'never armed, pacer
+ * pinned to 1'. That blind spot cost a full day: the wire emitted one word per
+ * host frame at every setting of that flag while it read 1,1,384000,0,0.
+ * CHANGE: new row, no data path touched. Reply order:
+ *   armed,enabled,want,in_hz,out_hz,ratio,frames,popsL,popsR,repsL,repsR,occHL,occHR
+ * A healthy ratio-2 stream must show armed=1, ratio=2, in=192000, out=384000,
+ * and pops ~= ratio * frames per channel. pops stuck at 0 with reps climbing
+ * means the ring is starved -- the audiohub is not pacing.
+ * REVERT: delete this callback and its table row. */
+extern unsigned xua_csd_get_usb_ratio(void);   /* lib_xua, xua_audiohub.xc */
+/* 2026-11-09 mic decimation phase: the phase bound lives in the audiohub
+ * (file-scope, owner compute constraint 2026-11-09 -- the hot loop must own
+ * its compare operand); this task only sets and reads it, same pattern as
+ * xua_csd_set_usb_ratio. REVERT: delete these two externs with the PHASE
+ * callbacks and rows. */
+extern void     xua_csd_set_mic_phase(unsigned p);
+extern unsigned xua_csd_get_mic_phase(void);
+/* lib_xua, xua_audiohub.xc: port decimator observation (see the decimator
+ * there -- declared locally like the ratio/mic-phase externs above). */
+extern unsigned xua_csd_get_decim_slot(void);
+extern unsigned xua_csd_get_decim_pub(void);
+/* AUTO sentinel shared with the audiohub (xua_audiohub.xc
+ * CSD_MIC_PHASE_AUTO_X must equal this; the decimator lives there). */
+#define CSD_MIC_PHASE_AUTO 0xFFFFFFFFu
+/* lib_xua, xua_ep0_uacreqs.xc: what the USB host asked the single shared clock
+ * for, in order. See the recorder there for the reason. ok: 1 accepted,
+ * 0 rejected by the family check, 2 seen but equal to the current value. */
+extern unsigned xua_csd_clk_reqs(void);
+extern unsigned xua_csd_clk_accepted(void);
+extern unsigned xua_csd_clk_rejected(void);
+extern unsigned xua_csd_clk_hist_hz(unsigned i);
+extern unsigned xua_csd_clk_hist_ok(unsigned i);
+
+/* 2026-11-09, ratio 2 bring-up: read-only. Separates 'the host never asked for
+ * 192 kHz' from 'the host asked and the mic's 384 kHz request overwrote it'.
+ * Reply: reqs,accepted,rejected, then 8 x (hz:ok), oldest slot first is index 0
+ * of a wrapping ring. REVERT: delete this callback and its table row. */
+static SCPI_FPTR_CMD scpi_result_t src_clk_q(scpi_t *context)
+{
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "%u,%u,%u",
+                     xua_csd_clk_reqs(), xua_csd_clk_accepted(), xua_csd_clk_rejected());
+    for (unsigned i = 0u; i < 8u && n > 0 && n < (int)sizeof(buf) - 12; i++) {
+        n += snprintf(buf + n, sizeof(buf) - n, ",%u:%u",
+                      xua_csd_clk_hist_hz(i), xua_csd_clk_hist_ok(i));
+    }
+    if (n > 0) SCPI_ResultCharacters(context, buf, n);
+    return SCPI_RES_OK;
+}
+/* 2026-11-09 DIAG:SRC:DIVider? (assistant). Reports the EXACT triple the
+ * audiohub used to program the I2S ports -- curSamFreq, mClk, divide, numBits,
+ * dsdMode -- next to what this board tried to force (forced_samFreq,
+ * forced_mClk, seq). WHY: the owner's config gate is 'ES9219Q at 384k, ADC1 at
+ * 384k, USB out 48k, USB in 48k'. divide = mClk/(curSamFreq*numBits) at
+ * xua_audiohub.xc:1192 is the only thing that sets the wire frequency, and it
+ * reads the host's SET_CUR value, not the board's forced one, so this is the
+ * measurement that decides whether that config is achievable as written.
+ * Expected BCLK = mClk/divide; expected LRCLK = BCLK/numBits.
+ * REVERT: delete this callback and its table entry. */
+extern unsigned g_csd_div_curSamFreq, g_csd_div_mClk, g_csd_div_divide;
+extern unsigned g_csd_div_numBits, g_csd_div_dsdMode;
+extern unsigned g_csd_forced_samFreq, g_csd_forced_mClk, g_csd_forced_seq;
+static SCPI_FPTR_CMD scpi_result_t src_div_q(scpi_t *context)
+{
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%u,%u,%u,%u,%u,%u,%u,%u",
+                     g_csd_div_curSamFreq, g_csd_div_mClk, g_csd_div_divide,
+                     g_csd_div_numBits, g_csd_div_dsdMode,
+                     g_csd_forced_samFreq, g_csd_forced_mClk, g_csd_forced_seq);
+    if (n > 0) SCPI_ResultCharacters(context, buf, n);
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t src_info_q(scpi_t *context)
+{
+    /* 2026-11-09: widened 192 -> 352. WHY: the mic-phase tail below appends
+     * 12 more fields; ten u32 digits + comma per field makes the old size
+     * reachable, and snprintf returns the WOULD-BE length, which the reply
+     * call below then used -- an out-of-bounds read of `buf` at truncation,
+     * latent before because the 18-field worst case (~200 B) was rare. The
+     * clamp turns any future truncation into a short-but-in-bounds reply;
+     * SCPI_Write's own REPLY_MAX cap and reply_truncs counter stay the host
+     * visible truncation report. REVERT for both: restore char buf[192] and
+     * drop the clamp line. */
+    /* 2026-11-10: 352 -> 640 to match REPLY_MAX; snprintf returns the
+     * WOULD-BE length, so an undersized buffer here truncates INFO? at
+     * ~43 fields. REVERT: 352. */
+    char buf[2400];   /* dp172: was 1216 — truncated the tail at 114 fields */
+    extern unsigned g_csd_c_tail, g_csd_f_wt, g_csd_f_wait_n,
+                    g_csd_f_skip_n, g_csd_f_armed_n; /* REVERT(dp168) */
+    int n = snprintf(buf, sizeof(buf),
+                     "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                     csd_src_armed(), csd_src_is_enabled(), csd_src_get_want(),
+                     csd_src_diag_in_hz(), csd_src_diag_out_hz(),
+                     xua_csd_get_usb_ratio(), csd_src_diag_frames(),
+                     csd_src_diag_pops(0u), csd_src_diag_pops(1u),
+                     csd_src_diag_repeats(0u), csd_src_diag_repeats(1u),
+                     csd_src_diag_occ_high(0u), csd_src_diag_occ_high(1u),
+                     csd_src_diag_rate_rejects(),
+                     /* Block-engine witnesses replacing the 2026-11-09 tile
+                      * probe (same four slots, same positions: append-only
+                      * alignment rule): computes run, worst compute burst in
+                      * 10 ns ticks, rate hand-overs seen, last rate asked. */
+                     csd_src_diag_blocks(), csd_src_diag_block_ticks_max(),
+                     csd_src_diag_rate_calls(), csd_src_diag_last_req_hz());
+    /* 2026-11-09 mic decimation phase (owner request). WHY: the rig must be
+     * able to prove the phase took effect rather than trust the setter, and
+     * INFO? is the one reply the rig already parses positionally.
+     * CHANGE: 12 fields APPENDED at the end, original 18 untouched in place
+     * and order (append-only rule): phase,ratio,mode,cycles,fallbacks,
+     * hits0..hits7. phase = EFFECTIVE slot (AUTO reported as ratio-1, the
+     * slot it actually latches); mode 0=auto,1=operator-set; cycles = mic
+     * capture transfers; hits[s] = transfers whose word came from slot s;
+     * fallbacks = transfers where the selected phase never arrived. Counter
+     * scale: cycles is per transfer event, hits and fallbacks are PER CHANNEL
+     * (two increments per cycle) -- L and R latch independently, and a
+     * one-sided miss (e.g. only one fill site calling note) must be visible.
+     * Proof for phase p: delta(hits[p]) == 2 * delta(cycles) with fallbacks
+     * flat. REVERT: delete this block and widen the format string back. */
+    /* 2026-11-09: 6 more trailing fields (phase-origin alignment record).
+     * Append-only, so every field index that existing parsers rely on is
+     * unchanged. REVERT: drop the six fields and restore '13 * 11'. */
+    /* Raw ADC1 witness fields appended 2026-11-09 (cnt0,cnt1,or0,or1,sum0,
+     * sum1): what the IN instructions on the ADC ports actually returned.
+     * Needed because the buffer-level evidence cannot distinguish "the port
+     * read nothing" from "something overwrote it later". Append-only again,
+     * so all existing field indices hold. REVERT: drop 6 specifiers/args and
+     * restore '19 * 11'. */
+    extern unsigned g_csd_adc_cnt[2];
+    extern unsigned g_csd_adc_or[2];
+    extern unsigned g_csd_adc_sum[2];
+    extern unsigned g_csd_adc_ctr_seen;
+    extern unsigned g_csd_adc_fc_seen;
+    extern unsigned g_csd_gate_true, g_csd_gate_false, g_csd_ratio_live;
+    /* dp160 2026-11-13 pacing witnesses (see xua_audiohub.xc decl block).
+     * REVERT with the 7 tail fields. */
+    extern unsigned g_csd_wire_ticks_val, g_csd_wire_rem_val;
+    extern unsigned g_csd_span_min, g_csd_span_max, g_csd_resync_n; /* REVERT(dp171) */
+    extern unsigned g_csd_psw_alive, g_csd_psw_armed, g_csd_psw_latched,
+                    g_csd_psw_lead, g_csd_psw_tmr, g_csd_psw_prod; /* REVERT(dp172) */
+    extern unsigned g_csd_floor_n, g_csd_f_dmax;                   /* REVERT(dp172) */
+    /* REVERT(dp181): mic zero-birth witnesses (xua_audiohub.xc). */
+    extern unsigned g_csd_w_portn[2], g_csd_w_portz[2];
+    extern unsigned g_csd_w_pubn[2],  g_csd_w_pubz[2];
+    extern unsigned g_csd_w_shipn[2], g_csd_w_shipz[2];
+    extern unsigned g_csd_w_exch;
+    /* REVERT(s15-diag): receive_command wake-code histogram (xua_audiohub.xc). */
+    extern unsigned g_csd_cmd_tot, g_csd_cmd_sr, g_csd_cmd_start;
+    extern unsigned g_csd_cmd_stop, g_csd_cmd_unh, g_csd_cmd_last;
+    unsigned csd_src_diag_rc_total(void);
+    unsigned csd_src_diag_rc_site(unsigned i);
+    unsigned csd_src_diag_s16(unsigned i); /* REVERT(s16-diag) */
+    extern unsigned g_csd_w_iter;  /* REVERT(dp203) */
+    extern unsigned g_csd_w_dsdn;  /* REVERT(dp203) */
+    extern unsigned g_csd_w_portu[2]; /* REVERT(dp203) */
+    extern unsigned g_csd_handoff_calls, g_csd_task_loops,
+                    g_csd_task_past_take;                    /* REVERT(dp172) */
+    extern unsigned g_csd_p_slip_max, g_csd_p_pnext, g_csd_p_now,
+                    g_csd_p_force, g_csd_p_ptk;              /* REVERT(dp174) */
+    extern unsigned g_csd_f_add_n, g_csd_dn_min, g_csd_dn_max; /* REVERT(dp174) */
+    extern unsigned g_csd_claim_pace_n;                        /* REVERT(dp177) */
+    extern unsigned g_csd_it_adc_ticks, g_csd_it_pre_ticks, g_csd_fl_ticks;
+    extern unsigned g_csd_it_n, g_csd_fl_wait;
+    extern unsigned g_csd_tt_ticks, g_csd_tt_n;
+    extern unsigned g_csd_xfer_tok;
+    extern unsigned g_csd_xfer_else;
+    extern unsigned g_csd_xfer_n, g_csd_xfer_ticks, g_csd_xfer_max;
+    extern unsigned g_csd_xt_ct, g_csd_xt_in, g_csd_xt_out;
+    extern unsigned g_csd_xt_ct_n, g_csd_xt_in_n, g_csd_xt_out_n;
+    extern unsigned g_csd_xt_ubm, g_csd_xt_ubm_n, g_csd_xt_ubm_max;
+    extern unsigned g_csd_ubm_calls, g_csd_eq_frames, g_csd_eq_delay_frames,
+                    g_csd_eq_ticks_max;
+    extern unsigned g_csd_bq_calls[2], g_csd_bq_in_or[2], g_csd_bq_in_last[2];
+    extern unsigned g_csd_bq_out_last[2], g_csd_bq_in_nz[2];
+    extern unsigned g_csd_bq_out_or[2];
+    extern unsigned g_csd_bq_cfg_calls, g_csd_bq_clear_calls;
+    extern unsigned g_csd_lrclk_emit, g_csd_lrclk_ts_min, g_csd_lrclk_ts_max;
+    extern unsigned g_csd_ubm_reg_tot[5], g_csd_ubm_reg_max[5];
+    /* Relocated EQ task witnesses (2026-11-10, csd_dsp.xc): underrun = pop
+     * skipped (pipeline fill on enable, or dead task -- must be transient/0),
+     * overrun = push skipped (EQ task cannot sustain frame rate -- hard
+     * qualification failure, must read 0), occ_high = packed ring
+     * high-water (in << 16 | out), cfg_adopt = engine config adoptions run
+     * by the task. REVERT with the ring. */
+    extern unsigned g_csd_eq_underrun, g_csd_eq_overrun, g_csd_eq_occ_high;
+    extern unsigned g_csd_eq_cfg_adopt;
+    if (n > 0) {   /* REVERT(dp182): gate removed — was n < sizeof-8-82*11 */ /* tail is 80 fields
+                                                          * after eq_kernel_src
+                                                          * (2026-11-11 tap) */
+        const unsigned ratio = xua_csd_get_usb_ratio();
+        unsigned ph = xua_csd_get_mic_phase();
+        const unsigned mode = (ph == CSD_MIC_PHASE_AUTO) ? 0u : 1u;
+        if (ph == CSD_MIC_PHASE_AUTO) ph = (ratio > 0u) ? (ratio - 1u) : 0u;
+        n += snprintf(buf + n, sizeof(buf) - (unsigned)n,
+                      /* 2026-11-09 fix (found by sa-0-5865978d): this format
+                       * string lost its LEADING comma when the alignment fields
+                       * were appended, so the last base field and `phase` merged
+                       * ("48000"+"7" -> "480007") and the reply parsed as 36
+                       * fields instead of 37, silently shifting every positional
+                       * reader. CHANGE: leading comma restored, 19 specifiers for
+                       * 19 arguments (phase,ratio,mode,cycles,fallbacks,
+                       * hits0..7,align_slot,qrd0,qrd1,occ0,occ1,cycles).
+                       * REVERT: remove the leading comma (do not -- it is a bug). */
+                      /* 2026-11-10: specifier count and argument count are the
+                       * contract; check both (a truncated silent field drop is
+                       * how the 28/28 bug hid). The tail is 37 fields after the
+                       * 2026-11-10 removal of the six deleted-engine timer
+                       * probes from the end of the reply. */
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      /* 77 tail fields vs 73 specifiers as shipped (found
+                       * 2026-11-10 on image .96): snprintf drops surplus
+                       * ARGS in silence, so the four witnesses appended at
+                       * the end (fields 91..94) never reached the wire --
+                       * exactly the silent-field-drop this file's 11-09
+                       * note warns to check for. Specifier count ==
+                       * argument count is the contract. REVERT with 91..94. */
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      /* 3 more (2026-11-11, wire-word capture tap): indices
+                       * 95..97 tap_fires (committed L/R pairs at the selected
+                       * phase), tap_last_phase (ring phase of last commit),
+                       * tap_slot_eff (resolved presentation slot). Passing
+                       * armed runs require delta(tap_fires) > 0 and
+                       * tap_last_phase == tap_slot_eff. REVERT with the tap. */
+                      /* 2026-11-12: 11 -> 12 specifiers. regen_info_map.py
+                       * proved 107 args vs 106 %u: snprintf dropped the LAST
+                       * arg (g_csd_eq_stalls) in silence — the exact failure
+                       * the 11-10 note above warns about. REVERT: 11. */
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      /* dp160 2026-11-13: 7 specifiers for the 7 pacing
+                       * witnesses appended below (specifier==arg contract).
+                       * REVERT with those fields. */
+                      ",%u,%u,%u,%u,%u,%u,%u"
+                      ",%u,%u,%u,%u,%u,%u,%u,%u"
+                      ",%u,%u,%u"
+                      ",%u,%u,%u,%u,%u,%u,%u,%u"
+                      /* dp182 FIX: the comma that used to follow the dp177
+                       * literal terminated the FORMAT string there — snprintf
+                       * took 116 specifiers, silently dropped every later
+                       * argument INCLUDING the whole dp181 format literal
+                       * (which became argument #117). Specifier-after-comma
+                       * is the contract killer. Format now runs unbroken to
+                       * the dp181 chunk. REVERT: restore '",%u",'. */
+                      ",%u"   /* REVERT(dp177): claim pacer */
+                      /* 13 more (REVERT(dp181)): mic zero-birth witnesses
+                       * (xua_audiohub.xc g_csd_w_*): portn0/1, portz0/1,
+                       * pubn0/1, pubz0/1, shipn0/1, shipz0/1, exch.
+                       * REVERT(dp203): +1 = iter, dsdn, portu0/1 (skip hunt).
+                       * REVERT(s14): +2 = push_n, push_over (double-buffer
+                       * commit parity + capacity-backoff witness). */
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      ",%u,%u"
+                      /* REVERT(s15-diag): +11 = cmd_tot, cmd_sr, cmd_start,
+                       * cmd_stop, cmd_unh, cmd_last (receive_command wake
+                       * codes, xua_audiohub.xc) + rc_total, rc_site0..3
+                       * (src_reconfigure attribution, csd_src_block.c).
+                       * REVERT(s16-diag): trailing comma inside the s15
+                       * literal removed (it was the last literal, so it
+                       * only emitted a stray separator; as a NON-last
+                       * literal it would silently turn every later literal
+                       * into an extra arg — the dp181 comma trap). */
+                      ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                      /* REVERT(s16-diag): +8 = blkzL, blkzR (last-4
+                       * pop-block zero histograms, 8 b/slot, newest low),
+                       * popzL, popzR (cumulative zero pops), pbase (last
+                       * commit base), pocc0/1 (occ after last commit),
+                       * ovlv (stale-region overwrite count).
+                       * +4 = lgg0/1 (lead-gate holds), lggz0/1 (lead-gate
+                       * holds of a zero last word). */
+                      ",%u,%u,%u,%u,%u,%u,%u,%u"
+                      ",%u,%u,%u,%u"
+                      /* REVERT(bp21): +3 = mirror-selection witnesses
+                       * (csd_dsp.xc): pub_n (pop-side pairs published, one
+                       * per host frame at slot phase 0), copy_n (mirror
+                       * copies, one per audio frame), hold_n (copies with
+                       * no new pair). delta(pub_n)==delta(copy_n) proves
+                       * skew-free 1:1 mirror-to-pop accounting. */
+                      ",%u,%u,%u"
+                      /* REVERT(bp31): +2 = mic-frame-aligned mirror skew
+                       * witnesses (csd_dsp.xc): mir_relock_n (FIFO window
+                       * escapes) and mir_lag (prod_n - cursor at the last
+                       * read: bounded constant == skew-free 1:1). */
+                      ",%u,%u",
+
+                      ph, ratio, mode,
+                      /* 2026-11-10: these 16 fields reported the deleted latch
+                       * decimator. Same field COUNT, new meaning, so every
+                       * positional reader stays aligned (the field-count bug in
+                       * the note above is why count is sacred). F1 = the count
+                       * the port decimator presents, F2 = words it has presented
+                       * to the mic stream (expect ~= host_rate x seconds); F3..F16
+                       * reserved at 0 for the phase sweep. */
+                      xua_csd_get_decim_slot(), xua_csd_get_decim_pub(),
+                      /* 2026-11-12 gate attribution in the first 3 reserved
+                       * zeros: transfer-gate true/false branch counts and the
+                       * live g_csd_usb_ratio at last gate-true. REVERT with
+                       * CSD_ADC_DIAG. */
+                      g_csd_gate_true, g_csd_gate_false, g_csd_ratio_live,
+                      /* transfer-frame cost witnesses (2026-11-12): total
+                       * 10 ns ticks and count over gate-entry..pre-floor.
+                       * REVERT with CSD_ADC_DIAG. */
+                      g_csd_tt_ticks, g_csd_tt_n,
+                      0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+                      /* 2026-11-11 armed-frame state-machine witnesses (last 4
+                       * reserved zeros of this 16-field block; count sacred):
+                       * ctr_seen = bitmask of audioToUsbRatioCounter values the
+                       * decimator gates ever saw; fc_seen = bitmask of
+                       * frameCount at the ADC reads; xfer_tok = collect
+                       * (prefetch) transfers; xfer_else = plain transfers.
+                       * REVERT with CSD_ADC_DIAG. */
+                      g_csd_adc_ctr_seen, g_csd_adc_fc_seen,
+                      g_csd_xfer_tok, g_csd_xfer_else,
+                      /* raw ADC1 witness (see xua_audiohub.xc): all zero with a
+                       * nonzero stimulus means the IN instructions never saw the
+                       * wire; nonzero means the loss is downstream of the read. */
+                      g_csd_adc_cnt[0], g_csd_adc_cnt[1],
+                      g_csd_adc_or[0], g_csd_adc_or[1],
+                      g_csd_adc_sum[0], g_csd_adc_sum[1],
+                      /* 3 more (2026-11-10): transfer count, total stall ticks,
+                       * worst stall tick -- 10 ns units. UNCONDITIONAL on
+                       * purpose: this file is C and does NOT receive
+                       * CSD_EXTRA_FLAGS (measured: with the fields behind
+                       * #ifdef CSD_XFER_TIMING the reply stayed at 43 fields
+                       * although the flag was present for the XC sources), so a
+                       * gated readout is an invisible no-op. The globals are
+                       * defined unconditionally in xua_audiohub.xc; only the
+                       * increments are gated, so a build without the flag reads
+                       * three zeros. */
+                      g_csd_xfer_n, g_csd_xfer_ticks, g_csd_xfer_max,
+                      g_csd_xt_ct, g_csd_xt_in, g_csd_xt_out,
+                      g_csd_xt_ct_n, g_csd_xt_in_n, g_csd_xt_out_n,
+                      g_csd_xt_ubm, g_csd_xt_ubm_n, g_csd_xt_ubm_max,
+                      /* 16 more (2026-11-10): EQ-path witnesses for the
+                       * 384 kHz left-channel shelf fault. Names (append-only,
+                       * indices 55..70): ubm_calls, eq_frames, eq_delay_frames,
+                       * eq_ticks_max (10 ns ticks, worst burst around the two
+                       * adsp_biquad calls), bq_calls_l, bq_calls_r, bq_in_or_l,
+                       * bq_in_or_r, bq_in_last_l, bq_in_last_r, bq_out_last_l,
+                       * bq_out_last_r, bq_in_nz_l, bq_in_nz_r, bq_cfg_calls,
+                       * bq_clear_calls. Increments are gated by
+                       * CSD_EQ_DIAG_WITNESS (build flag); the globals exist
+                       * always so this file links without the flag. A dead
+                       * channel shows calls advancing with in_or stuck or
+                       * in_nz==0 while the other channel lives.
+                       * REVERT: delete these 16 fields. */
+                      g_csd_ubm_calls, g_csd_eq_frames, g_csd_eq_delay_frames,
+                      g_csd_eq_ticks_max,
+                      g_csd_bq_calls[0], g_csd_bq_calls[1],
+                      g_csd_bq_in_or[0], g_csd_bq_in_or[1],
+                      g_csd_bq_in_last[0], g_csd_bq_in_last[1],
+                      g_csd_bq_out_last[0], g_csd_bq_out_last[1],
+                      g_csd_bq_in_nz[0], g_csd_bq_in_nz[1],
+                      g_csd_bq_cfg_calls, g_csd_bq_clear_calls,
+                      g_csd_bq_out_or[0], g_csd_bq_out_or[1],
+                      g_csd_lrclk_emit, g_csd_lrclk_ts_min,
+                      g_csd_lrclk_ts_max,
+                      /* 10 more (2026-11-10): UBM sub-region cost witnesses
+                       * (indices 76..85): ap_tot,ap_max,pw_tot,pw_max,
+                       * gen_tot,gen_max,dsp_tot,dsp_max,ubm_tot,ubm_max --
+                       * reference (10 ns) ticks; divide tot by xt_ubm_n (or
+                       * ubm_calls) for the mean. REVERT: delete. */
+                      g_csd_ubm_reg_tot[0], g_csd_ubm_reg_max[0],
+                      g_csd_ubm_reg_tot[1], g_csd_ubm_reg_max[1],
+                      g_csd_ubm_reg_tot[2], g_csd_ubm_reg_max[2],
+                      g_csd_ubm_reg_tot[3], g_csd_ubm_reg_max[3],
+                      g_csd_ubm_reg_tot[4], g_csd_ubm_reg_max[4],
+                      /* 4 more (2026-11-10): relocated EQ task witnesses
+                       * (indices 86..89): eq_underrun, eq_overrun,
+                       * eq_occ_high (in<<16|out), eq_cfg_adopt. Passing runs
+                       * require eq_overrun == 0 and eq_underrun transient
+                       * (pipeline fill only). REVERT: delete these 4 fields. */
+                      g_csd_eq_underrun, g_csd_eq_overrun,
+                      g_csd_eq_occ_high, g_csd_eq_cfg_adopt,
+                      /* 1 more (2026-11-10, host coefficient aperture):
+                       * index 90 eq_kernel_src -- the TASK-APPLIED truth of
+                       * the single biquad section: 0 = shipped default
+                       * kernel (unity/identity), 1 = host-composed override
+                       * (DIAG:DSP:COEFFicient). Written by the EQ task at
+                       * config, so it reports what the engine is actually
+                       * running, unlike the request-side readback. A
+                       * measurement is attributable only through this
+                       * field. REVERT: delete this field. */
+                      csd_dsp_bq_diag_kernel_src(),
+                      /* 4 more (2026-11-10, atomic kernel block write +
+                       * soft-ramp): indices 91..94 eq_pause_events,
+                       * eq_pause_ticks_max (reference ticks of the worst
+                       * engage(0)..engage() window on the EQ task),
+                       * krnl_ramp_events (codec-server ramp halves run,
+                       * mirrored from the tile[0] owner's reply),
+                       * krnl_adopt_timeouts (adoption waits that hit the
+                       * bound -- passing runs read 0). REVERT: delete. */
+                      g_csd_eq_pause_events, g_csd_eq_pause_ticks_max,
+                      g_csd_krnl_ramp_events, g_csd_krnl_adopt_timeouts,
+                      csd_src_diag_tap_fires(), csd_src_diag_tap_phase(),
+                      csd_src_diag_tap_slot_eff(),
+                      /* 2026-11-11 armed-mic feed witnesses (fields 98, 99):
+                       * 98 = feed stores done by the UBM feed block (must
+                       * grow ~ubm_calls while armed; 0 while disarmed),
+                       * 99 = csd_feed_owner as the audio core sees it.
+                       * REVERT with the feed. */
+                      g_csd_feed_writes, csd_feed_owner,
+                      /* 3 more (2026-11-11, EXPERIMENT 11.11.30 stuck-compute
+                       * witnesses, REVERT with the tap): feed_enter counts
+                       * block-engine entries, feed_pc the (phase<<1|chan) of
+                       * the last compute entered, feed_in_pc 1 while one is
+                       * running. A frozen EQ task with feed_in_pc=1 names the
+                       * stuck fd_block_fir_compute. */
+                      csd_src_diag_feed_enter(), csd_src_diag_feed_pc(),
+                      csd_src_diag_feed_in_pc(),
+                      g_csd_eq_stalls,   /* 11.11.31 armed flow-control timeouts */
+                      /* 7 more (dp160 2026-11-13, armed self-pacing probe):
+                       * wire_ticks_val/wire_rem_val = floor stride latched at
+                       * loop entry (0 => floor never armed), it_adc = top..
+                       * end-of-I/O ticks/iter, it_pre = I/O..pre-floor ticks,
+                       * fl_ticks = floor-wait ticks, it_n = iterations,
+                       * fl_wait = iterations whose floor wait >= 20 ticks.
+                       * REVERT: delete these 7 fields. */
+g_csd_span_min, g_csd_span_max,
+                      /* REVERT(dp168): tail = floor diagnostics:
+                       * it_adc=g_csd_f_wt (floor stride ticks latched),
+                       * it_pre=g_csd_f_wait_n (blocking waits taken/s),
+                       * fl_ticks=g_csd_f_skip_n (expired-deadline skips/s),
+                       * it_n=g_csd_f_armed_n (floor latches, event),
+                       * fl_wait=g_csd_c_tail (frame rate/s) */
+                      g_csd_f_wt, g_csd_f_wait_n,
+                      g_csd_f_skip_n, g_csd_resync_n, g_csd_c_tail,
+                      /* REVERT(dp172): producer liveness ladder + floor
+                       * entry/debt. REVERT: delete these 8 fields. */
+                      g_csd_psw_alive, g_csd_psw_armed, g_csd_psw_latched,
+                      g_csd_psw_lead, g_csd_psw_tmr, g_csd_psw_prod,
+                      g_csd_floor_n, g_csd_f_dmax,
+                      g_csd_handoff_calls, g_csd_task_loops,
+                      g_csd_task_past_take,
+                      g_csd_p_slip_max, g_csd_p_pnext, g_csd_p_now,
+                      g_csd_p_force, g_csd_p_ptk, g_csd_f_add_n,
+                      g_csd_dn_min, g_csd_dn_max,
+                      g_csd_claim_pace_n,
+                      /* REVERT(dp181): mic zero-birth witnesses. */
+                      g_csd_w_portn[0], g_csd_w_portn[1],
+                      g_csd_w_portz[0], g_csd_w_portz[1],
+                      g_csd_w_pubn[0],  g_csd_w_pubn[1],
+                      g_csd_w_pubz[0],  g_csd_w_pubz[1],
+                      g_csd_w_shipn[0], g_csd_w_shipn[1],
+                      g_csd_w_shipz[0], g_csd_w_shipz[1],
+                      g_csd_w_exch, g_csd_w_iter, g_csd_w_dsdn,
+                      g_csd_w_portu[0], g_csd_w_portu[1],
+                      csd_src_diag_push_n(), csd_src_diag_push_over(),
+                      /* REVERT(s15-diag): see format block above. */
+                      g_csd_cmd_tot, g_csd_cmd_sr, g_csd_cmd_start,
+                      g_csd_cmd_stop, g_csd_cmd_unh, g_csd_cmd_last,
+                      csd_src_diag_rc_total(), csd_src_diag_rc_site(0),
+                      csd_src_diag_rc_site(1), csd_src_diag_rc_site(2),
+                      csd_src_diag_rc_site(3),
+                      /* REVERT(s16-diag): block-granularity ring witnesses. */
+                      csd_src_diag_s16(0u), csd_src_diag_s16(1u),
+                      csd_src_diag_s16(2u), csd_src_diag_s16(3u),
+                      csd_src_diag_s16(4u), csd_src_diag_s16(5u),
+                      csd_src_diag_s16(6u), csd_src_diag_s16(7u),
+                      csd_src_diag_s16(8u), csd_src_diag_s16(9u),
+                      csd_src_diag_s16(10u), csd_src_diag_s16(11u),
+                      /* REVERT(bp21): see format block above. */
+                      g_csd_mir_pub_n, g_csd_mir_copy_n, g_csd_mir_hold_n,
+                      /* REVERT(bp31): see format block above. */
+                      g_csd_mir_relock_n, g_csd_mir_lag_n);
+                      /* REVERT(dp203): +iter,dsdn,portu.
+                       * REVERT(dp202): dp197 dec_* chunk
+                       * removed with its witnesses (decouple.xc reverted);
+                       * tail field count 157 -> 147, verified on-device. */
+    }
+    if (n > 0) {
+        if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;   /* see above */
+        SCPI_ResultCharacters(context, buf, n);
+    }
+    return SCPI_RES_OK;
+}
+
+/* ---- DIAG:SRC:PHASE -- mic decimation phase (owner request 2026-11-09)
+ *
+ * "we need to have phase parameter to pick which sample to output during
+ *  the downsample process ... for 48K fs we need to run bit-perfect test 8
+ *  times with all 8 phase" -- the mic side decimates wire-rate slots to the
+ * host rate once per `ratio` frames (the port decimator in
+ * xua_audiohub.xc); this is the control that picks the slot. MIDI is the same
+ * SCPI engine (SysEx carries the ASCII text through csd_scpi_begin/put/end),
+ * so these two rows are the MIDI surface too -- no separate MIDI parsing, by
+ * design.
+ *
+ * Set: DIAG:SRC:PHASE <0..7> (8 = back to AUTO). Validated TWICE: the
+ * literal range by gen_u32, then against the CURRENT live ratio -- phase
+ * >= ratio is
+ * rejected with -221 ILLEGAL_PARAMETER_VALUE (a phase that can never fire is
+ * a rig bug waiting to read as a silent pass, the vacuous-pass shape this
+ * project has been bitten by twice). The host tells rejected from accepted
+ * by SYSTem:ERRor:NEXT? (empty queue == accepted) and always by
+ * DIAG:SRC:PHASE? re-reading what is in effect. The file's own
+ * constraint applies: no free-form reason string (device-dependent error
+ * info is off -- see push_hw_error), so the code plus the readback is the
+ * contract. A successful set replies "phase,ratio" so a one-shot command
+ * still confirms the accepted pair.
+ *
+ * ratio == 1 (stock capture): only phase 0 is settable and even it is
+ * inert -- the per-slot compare in the audiohub runs against
+ * CSD_MIC_SLOT_NEVER at ratio 1 (the boot value and the ratio-setter reset;
+ * the owner compute constraint allows only a load + compare per slot there,
+ * never a taken branch), and the transfer-point overwrite is guarded by
+ * g_csd_usb_ratio > 1u, so the banked bit-perfect capture results are
+ * untouched whether or not this command was ever used.
+ *
+ * REVERT: delete these two callbacks and their two table rows. */
+static SCPI_FPTR_CMD scpi_result_t src_phase_set(scpi_t *context)
+{
+    const char *why = "phase";
+    uint32_t v;
+    /* 0..7 = latch that slot; 8 = return to AUTO (the default). 8 is not a
+     * phase -- it is the reset token, so the "phase >= ratio rejected" rule
+     * applies to 0..7 only. Any other spelling fails gen_u32. */
+    if (!gen_u32(context, "phase", &v, 0u, 8u, &why)) {
+        (void)why;
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    const unsigned ratio = xua_csd_get_usb_ratio();
+    if (v < 8u && v >= ratio) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    xua_csd_set_mic_phase(v);   /* >= 8 clamps to AUTO in the audiohub setter */
+    char buf[24];
+    /* (unsigned) casts: xcore's uint32_t is unsigned long, and %u with a
+     * long argument drew -Wformat here; the reply digits are unchanged. */
+    int n = snprintf(buf, sizeof(buf), "%u,%u", (unsigned)v, ratio);
+    if (n > 0) SCPI_ResultCharacters(context, buf, n);
+    return SCPI_RES_OK;
+}
+
+/* Query: DIAG:SRC:PHASE? -> "phase,ratio,mode".
+ * phase is the EFFECTIVE slot: an unset (AUTO) phase is reported as ratio-1
+ * -- the slot it actually latches, which is today's implicit decimation --
+ * so the reply answers "what is being captured right now", not "what was
+ * last typed". mode separates auto (0) from operator-set (1) without
+ * changing the phase field's meaning. REVERT: delete with its row. */
+static SCPI_FPTR_CMD scpi_result_t src_phase_q(scpi_t *context)
+{
+    const unsigned ratio = xua_csd_get_usb_ratio();
+    unsigned ph = xua_csd_get_mic_phase();
+    const unsigned mode = (ph == CSD_MIC_PHASE_AUTO) ? 0u : 1u;
+    if (ph == CSD_MIC_PHASE_AUTO) ph = (ratio > 0u) ? (ratio - 1u) : 0u;
+    char buf[24];
+    int n = snprintf(buf, sizeof(buf), "%u,%u,%u", ph, ratio, mode);
+    if (n > 0) SCPI_ResultCharacters(context, buf, n);
+    return SCPI_RES_OK;
+}
+
+/* 2026-11-12 probe rings (see csd_src_block.c): the only bit-exact bench
+ * capture at ratio>1 — the mic echo path is resampled by ALSA (1-in-3
+ * real pairs + interpolation garbage). PROBE <0|1> arms+resets; POP? and
+ * FEED? dump CSV chunks (offset,count<=512). REVERT with the rings. */
+extern void     csd_probe_enable(unsigned on);
+extern unsigned csd_probe_base(void);
+extern unsigned csd_probe_reconf(void);
+extern unsigned csd_probe_reconf(void);
+extern unsigned csd_probe_fidx(void);
+extern unsigned csd_probe_ev_count(void);
+extern unsigned csd_probe_en_get(void);
+extern unsigned csd_probe_prepop(void);
+extern unsigned csd_probe_feedabs(void);
+extern unsigned csd_probe_armfidx_get(void);
+extern unsigned csd_probe_snap_n(void);
+extern unsigned csd_probe_snap_dataw(void);
+extern unsigned csd_probe_snap_ringsz(void);
+extern volatile unsigned s_snap_qaddr, s_snap_tile, s_feed_qaddr, s_feed_tile;
+unsigned csd_probe_mis0(void);
+unsigned csd_probe_mis1(void);
+unsigned csd_probe_blkdiff(void);
+unsigned csd_probe_qpop1(unsigned i);
+extern unsigned s_probe_blkpop[8];
+extern unsigned s_probe_blk_n;
+extern unsigned s_probe_c0pop;
+extern unsigned s_probe_reconfpop;
+extern unsigned s_probe_headc;
+/* dp144 REVERT: post-accept boundary witnesses (csd_src_block.c) */
+extern unsigned s_probe_bnd_feed[2], s_probe_bnd_pop[2];
+extern unsigned s_probe_bnd_wc0[2], s_probe_bnd_wc1[2];
+extern unsigned s_probe_bnd_head[2], s_probe_bnd_fa[2];
+extern unsigned s_probe_bnd_s0[2], s_probe_bnd_s1[2], s_probe_bnd_s2[2];
+extern unsigned s_probe_bnd_s3[2], s_probe_bnd_s15[2];
+extern unsigned s_probe_bnd_done;
+extern unsigned s_probe_bnd_scrc[2][4], s_probe_bnd_bcrc[2];
+extern unsigned s_probe_bnd_pblob, s_probe_bnd_pdata, s_probe_bnd_pscratch;
+extern volatile unsigned s_diag_qb[2], s_diag_pops_claim[2];        /* dp150 */
+extern volatile unsigned s_diag_popn_claim, s_diag_kabs_claim;      /* dp150 */
+extern volatile unsigned s_diag_pops_accept[2], s_diag_popn_accept; /* dp150 */
+extern unsigned s_probe_datac;
+extern unsigned s_probe_feedoff;
+extern volatile unsigned s_probe_snap_body_crc, s_probe_snap_body_nz;   /* dp111 REVERT */
+extern volatile unsigned s_probe_ring_direct_crc, s_probe_ring_direct_nz; /* dp113 REVERT */
+extern volatile unsigned s_snap_noowner;   /* dp114b REVERT */
+extern volatile unsigned s_probe_ring_pre_freeze_crc, s_probe_ring_pre_freeze_nz; /* dp117 */
+extern volatile unsigned s_witness_sp_slot, s_witness_sp_feed, s_witness_sp_snap; /* dp120 */
+extern volatile unsigned s_witness_stptr, s_witness_heapok, s_witness_fidx_cap, s_witness_winw0; /* dp122 */
+extern volatile unsigned src_heap_fail, src_heap_total, probe_heap_total; /* dp126 */
+extern volatile unsigned s_snap_progress, s_snap_entry; /* dp129 */
+extern volatile unsigned s_snap_crc_capture, s_snap_crc_diag; /* dp130 */
+extern volatile unsigned s_wit_g[4], s_snap_accepts; /* dp135 */
+unsigned csd_src_bypass_witness(void);
+unsigned csd_src_enabled_witness(void);
+extern unsigned s_probe_wchk;
+extern unsigned s_probe_wchk_snap;
+extern unsigned s_probe_wchk_run;
+extern unsigned s_feedcalls_task;
+extern unsigned s_feedcalls_audio;
+extern unsigned csd_probe_snap_word0(void);
+extern unsigned csd_probe_snap_calls_get(void);
+extern unsigned csd_probe_snap_dump(unsigned off, unsigned cnt);
+extern unsigned csd_probe_ev_dump(unsigned off, unsigned cnt);
+extern unsigned csd_probe_pre(void);
+extern unsigned csd_probe_dump(unsigned off, unsigned cnt, int is_pop);
+extern const char *csd_probe_dump_buf(void);
+extern unsigned csd_probe_popbase(void);
+extern unsigned csd_probe_pop_count(void);
+extern unsigned csd_probe_feed_count(void);
+extern int      csd_probe_pop_at(unsigned i, int out[2]);
+extern int      csd_probe_feed_at(unsigned i, int out[2]);
+
+static SCPI_FPTR_CMD scpi_result_t src_probe_set(scpi_t *context)
+{
+    uint32_t on = 0u;
+    const char *why = NULL;
+    if (!gen_u32(context, "on", &on, 0u, 1u, &why)) {
+        (void)why;
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    csd_probe_enable(on);
+    return SCPI_RES_OK;
+}
+
+/* Shared chunked CSV dump: DIAG:SRC:<POP|FEED>? <off>,<count> */
+static SCPI_FPTR_CMD scpi_result_t src_probe_q(scpi_t *context,
+                                               int is_pop)
+{
+    uint32_t off = 0u, cnt = 0u;
+    const char *why = NULL;
+    if (!gen_u32(context, "off", &off, 0u, 8191u, &why) ||
+        !gen_u32(context, "count", &cnt, 1u, 512u, &why)) {
+        (void)why;
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    const unsigned o = csd_probe_dump(off, cnt, is_pop);
+    if (o > 0) SCPI_ResultCharacters(context, csd_probe_dump_buf(), (int)o);
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t src_base_q(scpi_t *context)
+{
+    char buf[2400];   /* dp144/dp150/dp172: witness tail (122 fields) */
+    /* dp112: EXACT count — 33 originals + body_crc + body_nz = 35.
+     * dp110 shipped 34 %u for 33 args: a past-the-end read that fed the
+     * host a garbage tail field (384000 / 2409399996). Field-map from
+     * source, always. */
+    snprintf(buf, sizeof buf, "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",   /* dp135: 61 */
+             csd_probe_base(), csd_probe_popbase(),
+             csd_probe_reconf(), csd_probe_pre(), csd_probe_fidx(),
+             csd_probe_en_get(), csd_probe_prepop(),
+             csd_probe_feedabs(),                               csd_probe_armfidx_get(),
+                               csd_probe_snap_word0(), csd_probe_snap_n(),
+                               csd_probe_snap_dataw(),
+                               s_snap_qaddr, s_snap_tile, s_feed_qaddr, s_feed_tile,
+                               csd_probe_mis0(), csd_probe_mis1(),
+                               csd_probe_blkdiff(),
+                               s_probe_blk_n ? s_probe_blkpop[0] : 99999u,
+                               s_probe_blk_n > 1u ? s_probe_blkpop[1] : 99999u,
+                               s_probe_blk_n > 2u ? s_probe_blkpop[2] : 99999u,
+                               s_probe_blk_n > 3u ? s_probe_blkpop[3] : 99999u,
+                               s_probe_c0pop,
+                               s_probe_reconfpop, s_probe_headc,
+                               s_probe_datac, s_probe_feedoff,
+                               s_probe_wchk, s_probe_wchk_snap,
+                               s_probe_wchk_run, s_feedcalls_task,
+                               s_feedcalls_audio,
+                               s_probe_snap_body_crc, s_probe_snap_body_nz,
+                               s_probe_ring_direct_crc, s_probe_ring_direct_nz,
+                               s_snap_noowner,
+                               s_probe_ring_pre_freeze_crc, s_probe_ring_pre_freeze_nz,
+                               s_witness_sp_slot, s_witness_sp_feed, s_witness_sp_snap,
+                               s_witness_stptr, s_witness_heapok, s_witness_fidx_cap, s_witness_winw0,
+                               src_heap_fail, src_heap_total, probe_heap_total,
+                               csd_src_bypass_witness(), csd_src_enabled_witness(),
+                               s_snap_progress, s_snap_entry,
+                               s_snap_crc_capture, s_snap_crc_diag,
+                               s_wit_g[0], s_wit_g[1], s_wit_g[2], s_wit_g[3],
+                               s_snap_accepts);
+    /* dp144 REVERT: boundary witnesses appended as fields 61..83 (tails
+     * never shift existing indices — the host field map stays valid). */
+    {
+        int n = (int)strlen(buf);
+        snprintf(buf + n, sizeof buf - (size_t)n,
+                 ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u"
+                 ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                 s_probe_bnd_done,
+                 s_probe_bnd_feed[0], s_probe_bnd_pop[0],
+                 s_probe_bnd_wc0[0], s_probe_bnd_wc1[0], s_probe_bnd_head[0],
+                 s_probe_bnd_fa[0], s_probe_bnd_s0[0], s_probe_bnd_s1[0],
+                 s_probe_bnd_s2[0], s_probe_bnd_s3[0], s_probe_bnd_s15[0],
+                 s_probe_bnd_feed[1], s_probe_bnd_pop[1],
+                 s_probe_bnd_wc0[1], s_probe_bnd_wc1[1], s_probe_bnd_head[1],
+                 s_probe_bnd_fa[1], s_probe_bnd_s0[1], s_probe_bnd_s1[1],
+                 s_probe_bnd_s2[1], s_probe_bnd_s3[1], s_probe_bnd_s15[1],
+                 /* dp146 REVERT: bisection + alignment fields 84..96 */
+                 s_probe_bnd_scrc[0][0], s_probe_bnd_scrc[0][1],
+                 s_probe_bnd_scrc[0][2], s_probe_bnd_scrc[0][3],
+                 s_probe_bnd_scrc[1][0], s_probe_bnd_scrc[1][1],
+                 s_probe_bnd_scrc[1][2], s_probe_bnd_scrc[1][3],
+                 s_probe_bnd_bcrc[0], s_probe_bnd_bcrc[1],
+                 s_probe_bnd_pblob, s_probe_bnd_pdata, s_probe_bnd_pscratch);
+        /* dp150 REVERT: qpop1 row-map diagnostics, fields 97..105:
+         * qb0 qb1 pops0 pops1 popn kabs at claim; pops0 pops1 popn at
+         * the accept reset. */
+        n = (int)strlen(buf);
+        snprintf(buf + n, sizeof buf - (size_t)n,
+                 ",%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                 s_diag_qb[0], s_diag_qb[1],
+                 s_diag_pops_claim[0], s_diag_pops_claim[1],
+                 s_diag_popn_claim, s_diag_kabs_claim,
+                 s_diag_pops_accept[0], s_diag_pops_accept[1],
+                 s_diag_popn_accept);
+    }
+    SCPI_ResultCharacters(context, buf, (unsigned)strlen(buf));
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t src_pop_q(scpi_t *context)
+{ return src_probe_q(context, 1); }
+
+static SCPI_FPTR_CMD scpi_result_t src_qpop_q(scpi_t *context)
+{ return src_probe_q(context, 2); }
+
+static SCPI_FPTR_CMD scpi_result_t src_state_q(scpi_t *context)
+{
+    uint32_t off = 0u, cnt = 0u;
+    const char *why = NULL;
+    if (!gen_u32(context, "off", &off, 0u, 65535u, &why) ||
+        !gen_u32(context, "count", &cnt, 1u, 384u, &why)) {
+        (void)why;
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    const unsigned w0 = csd_probe_snap_word0();
+    const unsigned dw = csd_probe_snap_dataw();
+    const unsigned n = (w0 >= 1u && w0 <= 8u && (w0 & (w0 - 1u)) == 0u)
+        ? 264u + csd_probe_snap_ringsz() + 2u * w0 * dw : 0u;
+    char hdr[48];
+    int hl = snprintf(hdr, sizeof hdr, "N=%u,C=%u;", n,
+                           csd_probe_snap_calls_get());
+    (void)hl;
+    SCPI_ResultCharacters(context, hdr, (unsigned)strlen(hdr));
+    const unsigned o = csd_probe_snap_dump(off, cnt);
+    if (o > 0) SCPI_ResultCharacters(context, csd_probe_dump_buf(), (int)o);
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t src_ev_q(scpi_t *context)
+{
+    uint32_t off = 0u, cnt = 0u;
+    const char *why = NULL;
+    if (!gen_u32(context, "off", &off, 0u, 8191u, &why) ||
+        !gen_u32(context, "count", &cnt, 1u, 400u, &why)) {
+        (void)why;
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    const unsigned n = csd_probe_ev_count();
+    char hdr[32];
+    int hl = snprintf(hdr, sizeof hdr, "N=%u;", n);
+    (void)hl;
+    SCPI_ResultCharacters(context, hdr, (unsigned)strlen(hdr));
+    const unsigned o = csd_probe_ev_dump(off, cnt);
+    if (o > 0) SCPI_ResultCharacters(context, csd_probe_dump_buf(), (int)o);
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t src_feed_q(scpi_t *context)
+{ return src_probe_q(context, 0); }
+
+/* ---- codec register-write log (2026-11-29) ------------------------------
+ * WHY: the ES9219Q I2C readback is dead on this board (every register reads
+ * 0x00), so "the codec was told X" is only observable at the write. Diff two
+ * configurations that sound different by diffing their write streams.
+ * LOG? <start>,<count> -> "n;reg:val,reg:val,..." where n is the total count
+ * and reg has 0x10000 set for a PLL/SYNC-device write. */
+/* EMIT COUNTERS (2026-11-30) -- see xua_audiohub.xc. DEBUG:SRC:EMIT <0|1>
+ * gates them (they cost nothing while off); DEBUG:SRC:EMIT? returns
+ * "n,nonzero_L,nonzero_R,last_L,last_R" and clears the set. */
+extern unsigned g_csd_emit_ctr_on, g_csd_emit_n, g_csd_emit_l0_nz,
+                g_csd_emit_l1_nz, g_csd_emit_l0_last, g_csd_emit_l1_last;
+static SCPI_FPTR_CMD scpi_result_t src_emit_set(scpi_t *context)
+{
+    uint32_t v = 0u;
+    if (!SCPI_ParamUInt32(context, &v, true)) return SCPI_RES_ERR;
+    g_csd_emit_ctr_on = v ? 1u : 0u;
+    if (v) { g_csd_emit_n = 0u; g_csd_emit_l0_nz = 0u; g_csd_emit_l1_nz = 0u;
+             g_csd_emit_l0_last = 0u; g_csd_emit_l1_last = 0u; }
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t src_emit_q(scpi_t *context)
+{
+    char b[128];
+    int n = snprintf(b, sizeof b, "%u,%u,%u,%u,%u",
+                     g_csd_emit_n, g_csd_emit_l0_nz, g_csd_emit_l1_nz,
+                     g_csd_emit_l0_last, g_csd_emit_l1_last);
+    if (n > 0) SCPI_ResultCharacters(context, b, n);
+    return SCPI_RES_OK;
+}
+
+/* H1/H3 bench instruments (2026-11-30). CFGLOG?: every pass through the
+ * audiohub divide block as "cur,fabric,divide,numBits,mClk" -- a SECOND pass
+ * dividing by the HOST rate is the standing hypothesis for the silent armed
+ * state. EST?: running stats of the FINAL word the DAC-L pin is fed. */
+extern unsigned g_csd_cfglog_n;
+extern unsigned g_csd_cfglog[];
+extern long long g_csd_est_sum;
+extern unsigned g_csd_est_min, g_csd_est_max, g_csd_est_n, g_csd_est_zero_n;
+static SCPI_FPTR_CMD scpi_result_t src_cfglog_q(scpi_t *context)
+{
+    char b[512];
+    int o = snprintf(b, sizeof b, "%u;", g_csd_cfglog_n);
+    for (unsigned k = 0u; k < g_csd_cfglog_n && o > 0 && o < (int)sizeof b - 48; k++) {
+        const unsigned *e = &g_csd_cfglog[k * 5u];
+        int w = snprintf(b + o, sizeof b - (unsigned)o, "%s%u,%u,%u,%u,%u",
+                         k ? ";" : "", e[0], e[1], e[2], e[3], e[4]);
+        if (w > 0) o += w;
+    }
+    if (o > 0) SCPI_ResultCharacters(context, b, o);
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t src_est_q(scpi_t *context)
+{
+    char b[96];
+    int n = snprintf(b, sizeof b, "%u,%lld,%u,%u,%u",
+                     g_csd_est_n, g_csd_est_sum, g_csd_est_min, g_csd_est_max,
+                     g_csd_est_zero_n);
+    if (n > 0) SCPI_ResultCharacters(context, b, n);
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t dac_log_clear(scpi_t *context)
+{
+    (void)context;
+    csd_diag_reglog_clear();
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t dac_log_q(scpi_t *context)
+{
+    uint32_t start = 0u, cnt = 32u;
+    if (!SCPI_ParamUInt32(context, &start, true)) return SCPI_RES_ERR;
+    if (SCPI_ParamUInt32(context, &cnt, true)) { /* optional none */ }
+    if (cnt > 64u) cnt = 64u;
+    char b[1024];
+    int o = 0;
+    unsigned total = csd_diag_reglog_get(start, NULL, NULL);
+    o = snprintf(b, sizeof b, "%u;", total);
+    for (uint32_t k = 0u; k < cnt && o > 0 && o < (int)sizeof(b) - 24; k++) {
+        unsigned r = 0u, v = 0u;
+        (void)csd_diag_reglog_get(start + k, &r, &v);
+        int w = snprintf(b + o, sizeof b - (unsigned)o, "%s0x%x:0x%x",
+                         k ? "," : "", r, v);
+        if (w > 0) o += w;
+    }
+    SCPI_ResultCharacters(context, b, o);
+    return SCPI_RES_OK;
+}
+
+/* 11.11.36 mirror-select (REVERT with the tap): cold path only. */
+extern unsigned g_csd_src_echo_mode;
+static SCPI_FPTR_CMD scpi_result_t src_echo_set(scpi_t *context)
+{
+    uint32_t mode = 0u;
+    const char *why = NULL;
+    if (!gen_u32(context, "mode", &mode, 0u, 2u, &why)) {  /* 2 (dp158): ADC passthrough */
+        (void)why;
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    g_csd_src_echo_mode = mode;
+    return SCPI_RES_OK;
+}
+
+static SCPI_FPTR_CMD scpi_result_t src_set(scpi_t *context)
+{
+    uint32_t enable = 0u;
+    const char *why = NULL;                 /* gen_u32's reason string */
+    if (!gen_u32(context, "state", &enable, 0u, 1u, &why)) {
+        (void)why;
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;                /* the file's own idiom */
+    }
+    unsigned ap = 0u, sf = 0u, rf = 0u;
+#if defined(CSD_RELEASE) && CSD_RELEASE
+    /* RELEASE image: the resampler is pinned disarmed (csd_src_block.c pins
+     * want/enabled/active/armed to 0), so the command is ACCEPTED and
+     * answered with the true state -- which stays "off" -- and touches
+     * neither the codec, the journal nor the engine. A release board cannot
+     * be armed into the DSP path; nothing else about the engine is stubbed. */
+    (void)enable; (void)ap; (void)sf; (void)rf;
+    src_reply(context);
+    return SCPI_RES_OK;
+#endif
+    /* persist=1: an operator command is the only thing that journals the
+     * setting. A rate-change re-grant goes through the codec path with 0. */
+    if (!csd_diag_src_set(enable, 1u, &ap, &sf, &rf)) {
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_OK;
+    }
+    /* Mirror into the audio path only what the codec actually accepted, so the
+     * DSP can never be upsampling while the chip still has its own FIR on. */
+    /* Keep the tile[1] intent in step with the operator's command at once;
+     * the journal is the authority and the next stream start re-reads it. */
+    /* Intent is the operator's, not the codec's: set it from the command so
+     * the next stream start can force the rate and the grant can then land. */
+    csd_src_set_want(enable);
+    csd_src_set_enabled(ap);
+    src_reply(context);
+    return SCPI_RES_OK;
+}
+
+/* REVERT(dp183): runtime attribution probe — mask setter/query. bit0 skips
+ * the two csd_src_slot pop calls in the audiohub wire loop; bit1 skips the
+ * top-of-loop wire floor. Also echoes the (persistent, global) upsampler
+ * ECHO mode because DIAG:SRC:ECHO has no query handler. */
+unsigned g_csd_probe_mask = 0u;
+extern unsigned g_csd_src_echo_mode;
+static SCPI_FPTR_CMD scpi_result_t dbg_probe_set(scpi_t *context)
+{
+    int32_t v;
+    if (!SCPI_ParamInt32(context, &v, true)) return SCPI_RES_ERR;
+    g_csd_probe_mask = (unsigned)v;
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t dbg_probe_q(scpi_t *context)
+{
+    char b[32];
+    int n = snprintf(b, sizeof b, "%u,%u", g_csd_probe_mask,
+                     g_csd_src_echo_mode);
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(b)) n = (int)sizeof(b) - 1;
+    SCPI_ResultCharacters(context, b, n);
+    return SCPI_RES_OK;
+}
+
+/* REVERT(dp185): segment timing readout. seg[0]=L ADC read+clk emit,
+ * 1=R ADC read+clk emit, 2=DAC-L claim, 3=DAC-R claim, 4=floor block,
+ * 5=exchange block; 6=producer pass, 7=produce_pair. All in 10 ns ticks,
+ * accumulated; seg_n = wire frames counted while mask bit4 was set. */
+static SCPI_FPTR_CMD scpi_result_t dbg_seg_q(scpi_t *context)
+{
+    /* REVERT(dp199-attr): appended seg_b[0..3] + loop_ticks (append-only;
+     * the old 9 fields keep their positions). */
+    extern unsigned g_csd_seg[8], g_csd_seg_n;
+    extern unsigned g_csd_seg_b[6], g_csd_loop_ticks;
+    extern unsigned csd_gf_n_get(void);
+    extern void csd_lr_wit_get(unsigned*,unsigned*,unsigned*,unsigned*);
+    unsigned lmn[2], lmx[2], lsm[2], ln[2];
+    csd_lr_wit_get(lmn, lmx, lsm, ln);
+    char b[512];
+    int n = snprintf(b, sizeof b,
+                     "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                     g_csd_seg[0], g_csd_seg[1], g_csd_seg[2], g_csd_seg[3],
+                     g_csd_seg[4], g_csd_seg[5], g_csd_seg[6], g_csd_seg[7],
+                     g_csd_seg_n,
+                     g_csd_seg_b[0], g_csd_seg_b[1], g_csd_seg_b[2],
+                     g_csd_seg_b[3], g_csd_loop_ticks,
+                     g_csd_seg_b[4], g_csd_seg_b[5], csd_gf_n_get(),
+                     lmn[0], lmx[0], lsm[0], ln[0], lmn[1], lmx[1],
+                     lsm[1], ln[1]);
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(b)) n = (int)sizeof(b) - 1;
+    SCPI_ResultCharacters(context, b, n);
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t dbg_seg_clear(scpi_t *context)
+{
+    extern unsigned g_csd_seg[8], g_csd_seg_n;
+    for (int i = 0; i < 8; i++) g_csd_seg[i] = 0;
+    g_csd_seg_n = 0;
+    /* REVERT(dp199-attr): clear the appended bank too. */
+    extern unsigned g_csd_seg_b[6], g_csd_loop_ticks;
+    extern void csd_gf_n_clear(void);
+    extern void csd_lr_wit_clear(void);
+    for (int i = 0; i < 6; i++) g_csd_seg_b[i] = 0;
+    g_csd_loop_ticks = 0;
+    csd_gf_n_clear();
+    csd_lr_wit_clear();
+    return SCPI_RES_OK;
+}
+
+/* REVERT(dp177): dedicated pacer probe — unambiguous named readout of the
+ * live claim/floor pacing state (positional INFO tail proved error-prone). */
+static SCPI_FPTR_CMD scpi_result_t src_pace_q(scpi_t *context)
+
+{
+    extern unsigned g_csd_f_wnext, g_csd_f_now2, g_csd_f_wt, g_csd_f_add_n;
+    extern unsigned g_csd_claim_wnext, g_csd_claim_now, g_csd_claim_stp;
+    extern unsigned g_csd_claim_pace_n, g_csd_p_ptk, g_csd_p_pnext;
+    extern unsigned g_csd_ps_seq, g_csd_ps_consumed;
+    extern unsigned g_csd_ps_mbox_seq;
+    extern unsigned g_csd_ps_fresh; /* REVERT(dp196) */
+    extern unsigned g_csd_ps_starve, g_csd_ps_active;   /* REVERT(dp196) */
+    extern unsigned g_csd_wire_l0, g_csd_wire_seen, g_csd_wire_s1,
+                    g_csd_wire_s2, g_csd_wire_n;         /* REVERT(dp196) */
+    extern unsigned g_csd_prod_w0, g_csd_prod_n, g_csd_prod_tile,
+                    g_csd_wire_tile;   /* REVERT(dp196) */
+    extern unsigned g_csd_p_err, g_csd_p_dwl, g_csd_p_ptkxi; /* REVERT(dp198) */
+    extern unsigned g_csd_p_tdl, g_csd_p_pndl;               /* REVERT(dp198) */
+    /* REVERT(dp201): producer-pass attribution (csd_src_block.c,
+     * csd_ps_ring.c; PROBE bit4 gated accumulators, fixed-window deltas). */
+    extern unsigned g_csd_p_halt, g_csd_p_halt_n, g_csd_p_ifed, g_csd_p_ifed_n;
+    extern unsigned g_csd_p_snap, g_csd_p_snap_n, g_csd_p_claim, g_csd_p_claim_n;
+    extern unsigned g_csd_p_pop2, g_csd_p_passn, g_csd_p_ubm, g_csd_p_ubmn;
+    /* REVERT(dp201): tile[1] EQ task freeze attribution (csd_src_block.c). */
+    extern unsigned g_csd_eq_stage, g_csd_eq_stage_t;
+    extern unsigned g_csd_eq_claim_rounds, g_csd_eq_claim_exit;
+    extern unsigned g_csd_live_pop_in_commit, g_csd_live_snap_freeze;
+    extern unsigned g_csd_live_in_feed, g_csd_live_probe_popn;
+    char buf[640];   /* REVERT(dp201): 50 fields — widened from 384 */
+    int n = snprintf(buf, sizeof(buf),
+                     "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+                     "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+                     "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
+                     "%u,%u,%u,%u,%u,%u,%u,%u",
+                     g_csd_f_wt, g_csd_f_wnext, g_csd_f_now2, g_csd_f_add_n,
+                     g_csd_claim_stp, g_csd_claim_wnext, g_csd_claim_now,
+                     g_csd_claim_pace_n, g_csd_p_ptk, g_csd_p_pnext,
+                     g_csd_ps_seq, g_csd_ps_consumed,
+                     g_csd_ps_mbox_seq, g_csd_ps_fresh,
+                     g_csd_ps_starve, g_csd_ps_active,
+                     g_csd_wire_l0, g_csd_wire_seen, g_csd_wire_s1,
+                     g_csd_wire_s2, g_csd_wire_n,
+                     g_csd_prod_w0, g_csd_prod_n, g_csd_prod_tile,
+                     g_csd_wire_tile,
+                     g_csd_p_err, g_csd_p_dwl, g_csd_p_ptkxi,
+                     g_csd_p_tdl, g_csd_p_pndl,
+                     g_csd_p_halt, g_csd_p_halt_n, g_csd_p_ifed, g_csd_p_ifed_n,
+                     g_csd_p_snap, g_csd_p_snap_n, g_csd_p_claim, g_csd_p_claim_n,
+                     g_csd_p_pop2, g_csd_p_passn, g_csd_p_ubm, g_csd_p_ubmn,
+                     g_csd_eq_stage, g_csd_eq_stage_t,
+                     g_csd_eq_claim_rounds, g_csd_eq_claim_exit,
+                     g_csd_live_pop_in_commit, g_csd_live_snap_freeze,
+                     g_csd_live_in_feed, g_csd_live_probe_popn);
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    SCPI_ResultCharacters(context, buf, n);
+    return SCPI_RES_OK;
+}
+
+/* ---- SCPI v2 front end (csd_scpi_v2.c) ----------------------------------
+ * New product tree: SYS / DAC / ADC / SRC / EQ / MIX / AMP / FGEN, plus the
+ * DIAG (hardware) and DEBUG (instrumentation) split. Every callback below is
+ * defined in csd_scpi_v2.c and delegates to an existing API -- names change,
+ * behaviour does not. */
+SCPI_FPTR_CMD csd_v2_src_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_ratio_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_wirer_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_lat_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_def(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_len_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_len_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_eq_delay_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mute_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mute_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mute_toggle(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_filt_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_filt_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_aux_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_aux_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_vol_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_vol_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_amp_state_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_amp_save_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_amp_save_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mix_usb_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_mix_fgen_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_i2c_read(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_i2c_write(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_adc_reg_read(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_adc_reg_write(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_adc_state_q(scpi_t *c);
+
 static const scpi_command_t csd_commands[] = {
     /* IEEE 488.2 mandated subset */
     { .pattern = "*IDN?",  .callback = q_idn     },   /* ours, not CoreIdnQ: see q_idn */
@@ -1865,6 +3413,20 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "DIAG:DSP:PRESet?", .callback = q_dsp   },
     { .pattern = "DIAG:DSP:PRESet",  .callback = set_dsp },
 
+    /* Host-side kernel aperture for the single biquad section (see
+     * coef_set's block note). Query and set halves are separate entries;
+     * the DEFault form restores the SHIPPED DEFAULT -- unity, not the
+     * former shelf. matchCommand cannot let one of these shadow another
+     * (a row whose pattern is exhausted while the header still has text
+     * fails the match), so row order is not load-bearing. */
+    { .pattern = "DIAG:DSP:COEFFicient?",        .callback = coef_q       },
+    { .pattern = "DIAG:DSP:COEFFicient:FORMat?", .callback = coef_format_q},
+    { .pattern = "DIAG:DSP:COEFFicient:DEFault", .callback = coef_default },
+    { .pattern = "DIAG:DSP:COEFFicient",         .callback = coef_set     },
+    /* Witness-window control and transport loss counters (see the handlers). */
+    { .pattern = "DEBUG:DSP:CLEAR",              .callback = dsp_clear      },
+    { .pattern = "DEBUG:REPLY?",                 .callback = reply_stats_q  },
+
     /* Unit identity. Queries only -- there is deliberately no setter and no
      * OTP write path. Patterns carry no parameter placeholders, same rule as
      * above: libscpi matches the pattern against the command HEADER only. */
@@ -1879,6 +3441,10 @@ static const scpi_command_t csd_commands[] = {
      * SCPI_Param*() inside the callback. */
     { .pattern = "REGister:READ?",  .callback = reg_read_q },
     { .pattern = "REGister:WRITE",  .callback = reg_write  },
+
+    /* FIR preset select (two-button hold companion, 2026-11-16). */
+    { .pattern = "DIAG:FILTer:STATe?", .callback = q_filter_state },
+    { .pattern = "DIAG:FILTer:TOGgle", .callback = cmd_filter_toggle },
 
     /* Function generator. Set and query halves are separate entries, and no
      * pattern carries a parameter placeholder -- both rules established by
@@ -1911,6 +3477,46 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "PERSISTence:SAVE",        .callback = persist_save    },
     { .pattern = "POWER:TIMEout",           .callback = power_timeout_set },
     { .pattern = "POWER:TIMEout?",          .callback = power_timeout_q   },
+    /* One control for XMOS upsampling and the DAC's FIR bypass together.
+     * Reply is "xmos_en,applied,frame_hz,codec_refusals,src_refusals". */
+    { .pattern = "DIAG:SRC:STATe",   .callback = src_set           },
+    { .pattern = "DIAG:SRC:ECHO",    .callback = src_echo_set      },
+    { .pattern = "DEBUG:SRC:EMIT",   .callback = src_emit_set      },
+    { .pattern = "DEBUG:SRC:CFGLOG?", .callback = src_cfglog_q     },
+    { .pattern = "DEBUG:SRC:EST?",   .callback = src_est_q         },
+    { .pattern = "DEBUG:SRC:EMIT?",  .callback = src_emit_q        },
+    { .pattern = "DEBUG:DAC:LOG:CLEAR", .callback = dac_log_clear    },
+    { .pattern = "DEBUG:DAC:LOG?",   .callback = dac_log_q          },
+    { .pattern = "DIAG:SRC:PROBE",   .callback = src_probe_set     },
+
+
+    { .pattern = "DIAG:SRC:PACE?",   .callback = src_pace_q        },
+    /* REVERT(dp183): attribution probe (see handlers above). */
+    { .pattern = "DEBUG:CSD:PROBE?",        .callback = dbg_probe_q       },
+    { .pattern = "DEBUG:CSD:PROBE",         .callback = dbg_probe_set     },
+    /* REVERT(dp185): segment timing readout (audiohub g_csd_seg). */
+    { .pattern = "DEBUG:CSD:SEG?",          .callback = dbg_seg_q         },
+    { .pattern = "DEBUG:CSD:SEG:CLEAR",     .callback = dbg_seg_clear     },
+    { .pattern = "DIAG:SRC:BASE?",   .callback = src_base_q        },
+    { .pattern = "DIAG:SRC:POP?",    .callback = src_pop_q         },
+    { .pattern = "DIAG:SRC:QPOP?",   .callback = src_qpop_q        },
+    { .pattern = "DIAG:SRC:FEED?",   .callback = src_feed_q        },
+    { .pattern = "DIAG:SRC:EV?",     .callback = src_ev_q          },
+    /* SCPI v2: the snapshot dump moved to DEBUG:SRC:SNAP?, because "STATE?"
+     * collided case-insensitively with "STATe?" and made the state query
+     * unreachable (measured: STATe? answered empty). */
+    { .pattern = "DIAG:SRC:STATe?",  .callback = src_q             },
+    /* Read-only truth table (see src_info_q): armed/enabled/want/rates/ratio
+     * plus the pop side of the ring. New 2026-11-09; REVERT: delete this row. */
+    { .pattern = "DIAG:SRC:INFO?",   .callback = src_info_q        },
+    /* Host clock-request history (see src_clk_q). REVERT: delete this row. */
+    { .pattern = "DIAG:SRC:CLK?",    .callback = src_clk_q         },
+    { .pattern = "DIAG:SRC:DIVider?", .callback = src_div_q        },
+    /* Mic decimation phase (owner request 2026-11-09): set 0..ratio-1, read
+     * effective phase + ratio + auto/operator mode. MIDI carries the same
+     * text as SysEx -- see src_phase_set. REVERT: delete these two rows. */
+    { .pattern = "DIAG:SRC:PHASE",   .callback = src_phase_set     },
+    { .pattern = "DIAG:SRC:PHASE?",  .callback = src_phase_q       },
     { .pattern = "VOLume:TRIM:LOAD",        .callback = vol_trim_load     },
     { .pattern = "VOLume:TRIM:SAVe",        .callback = vol_trim_save     },
     { .pattern = "VOLume:TRIM:RESET",       .callback = vol_trim_reset    },
@@ -1929,18 +3535,106 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "DEBUG:I2S?",               .callback = diag_i2s_q },
     { .pattern = "DEBUG:I2S:CLEAR",          .callback = diag_i2s_clear },
 #endif
-#ifdef CSD_LOOPBACK_TAP
-    /* Outside the release gate with its callbacks above. */
-    { .pattern = "DEBUG:LOOPback?",          .callback = loop_q },
-    { .pattern = "DEBUG:LOOPback:INDEX?",    .callback = loop_index_q },
-    { .pattern = "DEBUG:LOOPback",           .callback = loop_set },
-    { .pattern = "DEBUG:LOOPback:CLEAR",     .callback = loop_clear },
-#endif
 #ifndef SPECIALTYCIRCUITS_RELEASE   /* reopened: rows below reference callbacks
                                      * that only exist in a debug build */
     { .pattern = "DEBUG:GENerator:VOLume?",  .callback = gen_volume_q },
     { .pattern = "DEBUG:GENerator:DOPpRObe?",.callback = gen_dop_probe_q },
     { .pattern = "DEBUG:GENerator:STATe:REJect?", .callback = gen_reject_q },
+#endif
+
+    /* ================= SCPI v2 product tree ================= */
+    { .pattern = "SYStem:FIRMware?",        .callback = q_idn },
+    { .pattern = "SYStem:PERSist:SAVe",     .callback = persist_save },
+
+    { .pattern = "DAC:MUTe",                .callback = csd_v2_mute_set },
+    { .pattern = "DAC:MUTe?",               .callback = csd_v2_mute_q },
+    { .pattern = "DAC:MUTe:TOGgle",         .callback = csd_v2_mute_toggle },
+    { .pattern = "DAC:FILTer",              .callback = csd_v2_filt_set },
+    { .pattern = "DAC:FILTer?",             .callback = csd_v2_filt_q },
+    { .pattern = "DAC:AUX:BYPas",           .callback = csd_v2_aux_set },
+    { .pattern = "DAC:AUX:BYPas?",          .callback = csd_v2_aux_q },
+    { .pattern = "DAC:VOLume:LEVel",        .callback = csd_v2_vol_set },
+    { .pattern = "DAC:VOLume:LEVel?",       .callback = csd_v2_vol_q },
+    { .pattern = "DAC:VOLume:OFFSet:LEFT",  .callback = vol_trim_left },
+    { .pattern = "DAC:VOLume:OFFSet:RIGHT", .callback = vol_trim_right },
+    { .pattern = "DAC:VOLume:OFFSet?",      .callback = vol_trim_q },
+
+    { .pattern = "ADC:STATe?",              .callback = csd_v2_adc_state_q },
+
+    { .pattern = "SRC:STATe",               .callback = csd_v2_src_set },
+    { .pattern = "SRC:STATe?",              .callback = csd_v2_src_q },
+    { .pattern = "SRC:RATio?",              .callback = csd_v2_src_ratio_q },
+    { .pattern = "SRC:WIRERate?",           .callback = csd_v2_src_wirer_q },
+    { .pattern = "SRC:LATency?",            .callback = csd_v2_src_lat_q },
+    { .pattern = "SRC:KERnel",              .callback = csd_v2_src_kern_set },
+    { .pattern = "SRC:KERnel?",             .callback = csd_v2_src_kern_q },
+    { .pattern = "SRC:KERnel:FORMat?",      .callback = coef_format_q },
+    { .pattern = "SRC:KERnel:DEFault",      .callback = csd_v2_src_kern_def },
+
+    { .pattern = "EQ:STATe",                .callback = csd_v2_eq_set },
+    { .pattern = "EQ:STATe?",               .callback = csd_v2_eq_q },
+    { .pattern = "EQ:LENgth",               .callback = csd_v2_eq_len_set },
+    { .pattern = "EQ:LENgth?",              .callback = csd_v2_eq_len_q },
+    { .pattern = "EQ:DELay?",               .callback = csd_v2_eq_delay_q },
+    { .pattern = "EQ:KERnel",               .callback = coef_set },
+    { .pattern = "EQ:KERnel?",              .callback = coef_q },
+    { .pattern = "EQ:KERnel:FORMat?",       .callback = coef_format_q },
+    { .pattern = "EQ:KERnel:DEFault",       .callback = coef_default },
+
+    { .pattern = "MIX:GAIN:USB",            .callback = mixer_gain_host },
+    { .pattern = "MIX:GAIN:USB?",           .callback = csd_v2_mix_usb_q },
+    { .pattern = "MIX:GAIN:FGEN",           .callback = mixer_gain_gen },
+    { .pattern = "MIX:GAIN:FGEN?",          .callback = csd_v2_mix_fgen_q },
+    { .pattern = "MIX:GAIN?",               .callback = mixer_gain_q },
+
+    { .pattern = "AMP:POWer:STATe?",        .callback = csd_v2_amp_state_q },
+    { .pattern = "AMP:POWer:TIMeout",       .callback = power_timeout_set },
+    { .pattern = "AMP:POWer:TIMeout?",      .callback = power_timeout_q },
+    { .pattern = "AMP:POWer:SAVe",          .callback = csd_v2_amp_save_set },
+    { .pattern = "AMP:POWer:SAVe?",         .callback = csd_v2_amp_save_q },
+
+    { .pattern = "FGEN:SINe",               .callback = gen_sine },
+    { .pattern = "FGEN:SQUare",             .callback = gen_square },
+    { .pattern = "FGEN:SWEep",              .callback = gen_sweep },
+    { .pattern = "FGEN:TONEs",              .callback = gen_tones },
+    { .pattern = "FGEN:NOISe",              .callback = gen_noise },
+    { .pattern = "FGEN:DC",                 .callback = gen_dc },
+    { .pattern = "FGEN:STATe",              .callback = gen_off },
+    { .pattern = "FGEN:STATe?",             .callback = gen_state_q },
+    { .pattern = "FGEN:OFF",                .callback = gen_off },
+#ifndef SPECIALTYCIRCUITS_RELEASE
+    { .pattern = "DIAG:I2C:READ?",          .callback = csd_v2_i2c_read },
+    { .pattern = "DIAG:I2C:WRITe",          .callback = csd_v2_i2c_write },
+    { .pattern = "DIAG:DAC:REGister:READ?", .callback = reg_read_q },
+    { .pattern = "DIAG:DAC:REGister:WRITe", .callback = reg_write },
+    { .pattern = "DIAG:ADC:REGister:READ?", .callback = csd_v2_adc_reg_read },
+    { .pattern = "DIAG:ADC:REGister:WRITe", .callback = csd_v2_adc_reg_write },
+    { .pattern = "DEBUG:REPly?",            .callback = reply_stats_q },
+    { .pattern = "DEBUG:DSP:WITness:CLEAR", .callback = dsp_clear },
+    { .pattern = "DEBUG:SEG?",              .callback = dbg_seg_q },
+    { .pattern = "DEBUG:SEG:CLEAR",         .callback = dbg_seg_clear },
+    { .pattern = "DEBUG:SRC:INFO?",         .callback = src_info_q },
+    { .pattern = "DEBUG:SRC:BASE?",         .callback = src_base_q },
+    { .pattern = "DEBUG:SRC:PACE?",         .callback = src_pace_q },
+    { .pattern = "DEBUG:SRC:CLK?",          .callback = src_clk_q },
+    { .pattern = "DEBUG:SRC:DIVider?",      .callback = src_div_q },
+    { .pattern = "DEBUG:SRC:POP?",          .callback = src_pop_q },
+    { .pattern = "DEBUG:SRC:FEED?",         .callback = src_feed_q },
+    { .pattern = "DEBUG:SRC:EV?",           .callback = src_ev_q },
+    { .pattern = "DEBUG:SRC:SNAP?",         .callback = src_state_q },
+    { .pattern = "DEBUG:SRC:PROBe",         .callback = src_probe_set },
+    { .pattern = "DEBUG:SRC:PHASe",         .callback = src_phase_set },
+    { .pattern = "DEBUG:SRC:PHASe?",        .callback = src_phase_q },
+    { .pattern = "DEBUG:MIX:FRAMes?",       .callback = mixer_frames_q },
+    { .pattern = "DEBUG:MIX:BUSY?",         .callback = mixer_busy_q },
+    { .pattern = "DEBUG:MIX:TAIL?",         .callback = mixer_tail_q },
+    { .pattern = "DEBUG:MIX:HWCfg?",        .callback = mixer_hwcfg_q },
+    { .pattern = "DEBUG:MIX:DACPeak?",      .callback = mixer_dacpeak_q },
+    { .pattern = "DEBUG:MIX:DACPeak:CLEAR", .callback = mixer_dacpeak_clear },
+    { .pattern = "DEBUG:I2S?",              .callback = diag_i2s_q },
+    { .pattern = "DEBUG:I2S:CLEAR",         .callback = diag_i2s_clear },
+    { .pattern = "DEBUG:GEN:COUNts?",       .callback = gen_counts_q },
+    { .pattern = "DEBUG:VOL:MAILbox?",      .callback = gen_volume_q },
 #endif
 
     SCPI_CMD_LIST_END
@@ -1955,7 +3649,9 @@ static scpi_interface_t csd_interface = {
 };
 
 /* ---- context ---------------------------------------------------------- */
-#define INPUT_BUF_LEN   160
+/* INPUT_BUF_LEN is defined once, up with REPLY_MAX (2026-11-10 kernel
+ * container sizing) — a second 160-byte define here shadowed it for years
+ * and capped every SET command at one short line. */
 #define ERROR_QUEUE_N    16
 
 static char         input_buf[INPUT_BUF_LEN];

@@ -85,6 +85,20 @@ unsigned csd_diag_reg_writes(void);      /* host codec writes through us */
  * bus. Both MAY BLOCK on that core. Return 0 on failure; the caller turns a 0
  * into an SCPI hardware error rather than reporting a stale value. */
 int csd_diag_reg_read(unsigned reg, unsigned *val);
+/* Flip the ES9219Q 8x FIR preset (linear phase <-> hybrid) on the codec
+ * server owner; fire-and-forget, state is readable via reg 7 [7:5]. */
+void csd_diag_filter_toggle(void);
+
+/* FIR preset of record: the tile[0] owner's s_filter_bits >> 5
+ * (6 = hybrid, 0 = linear). The codec's I2C read path is dead (all regs
+ * read 0, CHIP_ID included), so csd_diag_reg_read() CANNOT be the source. */
+unsigned csd_diag_filter_state(void);
+
+/* Kernel-update soft-ramp halves (see AUDIOHW_CMD_KRNL_SEQ_* and
+ * csd_diag_scpi.c krnl_update_seq). post=0: ramp down and wait it out;
+ * post=1: unmute (chip ramps back to the volume registers' level) and
+ * restore the boot ramp rate. Both reply the owner-side event counter. */
+unsigned csd_diag_krnl_seq(unsigned post);
 
 /* L/R trim persistence proxy (csd_diag_regs.xc): forwards to the tile[0]
  * codec server, which is the only task allowed to drive PORT_SQI_*. See
@@ -98,6 +112,13 @@ int csd_diag_trim_save(unsigned packed);
  * (-1 never, 0 now, >0 seconds); get() returns the persisted value, or 300. */
 int csd_diag_pw_timeout_save(int sec, unsigned packed);
 int csd_diag_pw_timeout_get(void);
+/* Upsampling option. set() asks tile[0] to bypass the DAC's internal FIR and
+ * returns what actually happened: applied 1 only when the codec is genuinely
+ * being fed a 384 kHz or 352.8 kHz frame clock. get() reports current state
+ * without changing it. */
+int  csd_diag_src_set(unsigned want, unsigned persist, unsigned *applied,
+                      unsigned *samfreq, unsigned *refusals);
+void csd_diag_src_get(unsigned *applied, unsigned *samfreq, unsigned *refusals);
 /* Re-run tile[0]'s single volume applier so a trim change reaches regs 15/16.
  * Requests recomputation; it never writes a volume register itself. */
 void csd_diag_vol_reapply(void);
@@ -124,5 +145,12 @@ int csd_diag_identity_snapshot(csd_id_snapshot_t * unsafe snap);
 int csd_diag_identity_snapshot(csd_id_snapshot_t *snap);
 #endif
 int csd_diag_reg_write(unsigned reg, unsigned val);
+/* Codec register-write log (tile[0] ring). clear() resets it; get() returns the
+ * entry count and fills reg/val for one index (reg carries 0x10000 for a
+ * PLL/SYNC-device write). Used to diff the write stream between two
+ * configurations -- the chip's I2C readback is dead, so writes are the only
+ * evidence of what the codec was told. */
+void     csd_diag_reglog_clear(void);
+unsigned csd_diag_reglog_get(unsigned idx, unsigned *reg, unsigned *val);
 
 #endif /* __csd_diag_h__ */
