@@ -276,7 +276,7 @@ static src_st_t        *src_st;   /* shared-heap scalars (dp121) */
 unsigned g_csd_fq0_addr = 0u, g_csd_fq1_addr = 0u, g_csd_fmask = 0u;
 unsigned g_csd_ffilled = 0u, g_csd_frd = 0u, g_csd_fpop = 0u;
 static inline unsigned src_occ_of(unsigned c)
-{   (void)c; return (unsigned)(src_filled - g_csd_fpop); }
+{   (void)c; int d = (int)(src_filled - g_csd_fpop); return d > 0 ? (unsigned)d : 0u; }
 #define src_last  (src_st->last)
 
 static unsigned        s_in_hz;            /* host stream rate          */

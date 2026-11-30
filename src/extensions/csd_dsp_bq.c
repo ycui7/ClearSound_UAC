@@ -27,6 +27,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "dsp/adsp.h"
+#include "xmath/filter.h"
 #include "csd_dsp.h"
 #include "csd_dsp_bq_coeffs.h"
 #include "csd_eq_ring.h"   /* csd_eq_cfg_idx_get: rate stamp for kernel posts */
@@ -36,6 +37,7 @@
 #endif
 
 static int32_t bq_state[2][8] __attribute__((aligned(8)));   // per channel
+static filter_fir_s32_t fir_vpu[2];                          // VPU FIR state
 static const int32_t *bq_c = 0;     /* active biquad coeffs (task-owned)     */
 static int32_t bq_lsh = 0;
 static int bq_ready = 0;
@@ -142,12 +144,9 @@ unsigned csd_dsp_kernel_rate_limit(unsigned id)
 {
     if (id == CSD_KERNEL_ID_BIQUAD) return 5u;      /* structural, not budgeted */
     if (id != CSD_KERNEL_ID_FIR)    return 0u;
-#ifdef CSD_KERNEL_RATE_LIMITS_OFF
+    /* Owner directive 2026-11-30: per-rate artificial FIR limit removed;
+     * EQ FIR runs on XS3 VPU (filter_fir_s32) up to CSD_KERNEL_FIR_TAPS. */
     return CSD_KERNEL_FIR_TAPS;
-#else
-    const unsigned i = csd_eq_cfg_idx_get();
-    return (i < CSD_BQ_NUM_RATES) ? fir_limit_idx[i] : CSD_KERNEL_FIR_TAPS_AT_384;
-#endif
 }
 
 /* The stream rate the current limit was derived for, for FORMat?. */
@@ -223,6 +222,11 @@ void csd_dsp_bq_config(int rate_idx)
         k_src = 0u;
     }
     memset(bq_state, 0, sizeof bq_state);
+    if (k_engine == CSD_KERNEL_ID_FIR) {
+        memset(fir_hist, 0, sizeof fir_hist);
+        filter_fir_s32_init(&fir_vpu[0], fir_hist[0], k_live_taps, k_live, 0);
+        filter_fir_s32_init(&fir_vpu[1], fir_hist[1], k_live_taps, k_live, 0);
+    }
     memset(fir_hist, 0, sizeof fir_hist);
     fir_head = 0u;
     bq_ready = 1;
@@ -327,9 +331,8 @@ void csd_dsp_bq_frame(unsigned s[2])
 {
     if (!bq_ready) return;
     if (k_engine == CSD_KERNEL_ID_FIR) {
-        const int32_t *c = k_live;
-        const unsigned n = k_live_taps;
-        unsigned h = fir_head;
+        /* 2026-11-30: XS3 VPU-accelerated FIR (lib_xcore_math filter_fir_s32,
+         * 8-wide 32-bit vlmacc, native Q1.30 with shift=0). */
         for (unsigned ch = 0; ch < 2; ch++) {
 #ifdef CSD_EQ_DIAG_WITNESS
             g_csd_bq_calls[ch]++;
@@ -337,46 +340,14 @@ void csd_dsp_bq_frame(unsigned s[2])
             g_csd_bq_in_last[ch] = s[ch];
             if (s[ch]) g_csd_bq_in_nz[ch]++;
 #endif
-            /* Descending reads from the head, split into two branch-free
-             * linear passes at the array bottom. Equivalent tap-for-tap to
-             * the original `acc += c[i]*hist[(h-i) mod MAX]` loop (tap i
-             * pairs with hist[(h-i) mod MAX] in both), and single-writer
-             * task-owned state makes the split safe. Why not the modular
-             * loop: xobjdump of the 2026-11-10 capacity build shows the
-             * compiler emitting a shl+add address rebase plus NOP padding
-             * per tap (~40 core cycles/MAC; eq_ticks_max 10,362 at 1024
-             * taps); the per-tap-wrap sliding-pointer variant measured
-             * worse still (12,914) because the wrap compare cannot
-             * pipeline. Same MACs, same int64 acc, same >>30, same slot. */
-            int32_t *hist = fir_hist[ch];
-            int64_t acc = 0;
-            {
-                unsigned i = 0u;
-                const int32_t *cp = &c[0];
-                const int32_t *hp = &hist[h];
-                const unsigned m = (n <= h) ? n : (h + 1u);
-                while (i < m) {
-                    acc += (int64_t)(*cp) * (int64_t)(*hp);
-                    cp++; hp--; i++;
-                }
-                hp = &hist[CSD_KERNEL_MAX_TAPS - 1u];
-                while (i < n) {
-                    acc += (int64_t)(*cp) * (int64_t)(*hp);
-                    cp++; hp--; i++;
-                }
-            }
-            hist[h] = (int32_t)s[ch];
-            const int32_t y = (int32_t)(acc >> 30);
-            s[ch] = (unsigned)y;
+            s[ch] = (unsigned)filter_fir_s32(&fir_vpu[ch], (int32_t)s[ch]);
 #ifdef CSD_EQ_DIAG_WITNESS
             g_csd_bq_out_last[ch] = s[ch];
             g_csd_bq_out_or[ch] |= s[ch];
 #endif
         }
-        fir_head = (h + 1u == CSD_KERNEL_MAX_TAPS) ? 0u : h + 1u;
         return;
     }
-    const int sh = 30 - (int)bq_lsh;               /* Q(1+lsh).30 contract */
     for (unsigned ch = 0; ch < 2; ch++) {
 #ifdef CSD_EQ_DIAG_WITNESS
         g_csd_bq_calls[ch]++;
@@ -384,21 +355,9 @@ void csd_dsp_bq_frame(unsigned s[2])
         g_csd_bq_in_last[ch] = s[ch];
         if (s[ch]) g_csd_bq_in_nz[ch]++;
 #endif
-#ifdef CSD_DSP_BQ_VPU
+        /* Vendor VPU-accelerated biquad (owner directive 2026-11-30). */
         s[ch] = (unsigned)adsp_biquad((int32_t)s[ch], (q2_30 *)bq_c,
                                       bq_state[ch], (left_shift_t)bq_lsh);
-#else
-        int32_t *stt = bq_state[ch];
-        int64_t acc = (int64_t)bq_c[0] * (int32_t)s[ch]
-                    + (int64_t)bq_c[1] * stt[0]
-                    + (int64_t)bq_c[2] * stt[1]
-                    + (int64_t)bq_c[3] * stt[2]
-                    + (int64_t)bq_c[4] * stt[3];
-        int32_t y = (int32_t)(acc >> sh);
-        stt[1] = stt[0]; stt[0] = (int32_t)s[ch];
-        stt[3] = stt[2]; stt[2] = y;
-        s[ch] = (unsigned)y;
-#endif
 #ifdef CSD_EQ_DIAG_WITNESS
         g_csd_bq_out_last[ch] = s[ch];
         g_csd_bq_out_or[ch] |= s[ch];

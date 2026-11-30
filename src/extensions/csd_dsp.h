@@ -93,7 +93,7 @@ unsigned csd_dsp_get_preset(void);
  * the fit and the margin argument. REVERT to a single number by deleting the
  * table and returning CSD_KERNEL_FIR_TAPS from csd_dsp_kernel_rate_limit(). */
 #ifndef CSD_KERNEL_FIR_TAPS
-#define CSD_KERNEL_FIR_TAPS 128u          /* = the 48 kHz limit (largest tier) */
+#define CSD_KERNEL_FIR_TAPS 1024u         /* VPU filter_fir_s32 ceiling */
 #endif
 #define CSD_KERNEL_MAX_TAPS CSD_KERNEL_FIR_TAPS
 
