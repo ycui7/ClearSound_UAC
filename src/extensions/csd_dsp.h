@@ -51,9 +51,10 @@ unsigned csd_dsp_get_preset(void);
  *  is INFO? eq_kernel_src. All entry points run on the diagnostic thread
  *  except restore (also the audio thread, on a real rate change) and
  *  coef_seq (EQ task poll). */
-#define CSD_KERNEL_ID_BIQUAD   1u    /* 5 coeffs [b0,b1,b2,-a1,-a2], Q1.30   */
-#define CSD_KERNEL_ID_FIR      2u    /* exactly CSD_KERNEL_FIR_TAPS coeffs,
-                                      * Q1.30 (a short container is refused)  */
+#define CSD_KERNEL_ID_FIR      1u    /* general N-tap FIR, payload = N words  */
+#define CSD_KERNEL_ID_FIR_COS  2u    /* even/cosine symmetric FIR, ceil(N/2)  */
+#define CSD_KERNEL_ID_FIR_SIN  3u    /* odd/sine antisymmetric FIR, floor(N/2)*/
+unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps);
 #define CSD_KERNEL_HDR_BYTES  12u
 #define CSD_KERNEL_WIDTH_BITS 32u
 #define CSD_KERNEL_Q_SHIFT    30u
@@ -93,7 +94,7 @@ unsigned csd_dsp_get_preset(void);
  * the fit and the margin argument. REVERT to a single number by deleting the
  * table and returning CSD_KERNEL_FIR_TAPS from csd_dsp_kernel_rate_limit(). */
 #ifndef CSD_KERNEL_FIR_TAPS
-#define CSD_KERNEL_FIR_TAPS 1024u         /* VPU filter_fir_s32 ceiling */
+#define CSD_KERNEL_FIR_TAPS 2048u         /* VPU filter_fir_s32 verified max @ 48k */
 #endif
 #define CSD_KERNEL_MAX_TAPS CSD_KERNEL_FIR_TAPS
 

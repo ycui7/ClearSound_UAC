@@ -26,8 +26,8 @@
 // plain Q1.30 direct-form convolution, taps <= CSD_KERNEL_FIR_TAPS.
 #include <string.h>
 #include <stdint.h>
-#include "dsp/adsp.h"
 #include "xmath/filter.h"
+#include "xmath/vect/vect_s32.h"
 #include "csd_dsp.h"
 #include "csd_dsp_bq_coeffs.h"
 #include "csd_eq_ring.h"   /* csd_eq_cfg_idx_get: rate stamp for kernel posts */
@@ -36,14 +36,11 @@
 #include <stdio.h>
 #endif
 
-static int32_t bq_state[2][8] __attribute__((aligned(8)));   // per channel
 static filter_fir_s32_t fir_vpu[2];                          // VPU FIR state
-static const int32_t *bq_c = 0;     /* active biquad coeffs (task-owned)     */
-static int32_t bq_lsh = 0;
 static int bq_ready = 0;
 
-static unsigned k_engine = CSD_KERNEL_ID_BIQUAD;   /* task-owned after config */
-static unsigned k_live_taps = 5;
+static unsigned k_engine = CSD_KERNEL_ID_FIR;      /* task-owned after config */
+static unsigned k_live_taps = 1;
 /* The three big stores live in csd_dsp_store.c, in the tail-most DP bucket
  * (.dp.bss.large) so their size can never shift the bit-timed loop's data
  * layout -- see the block comment there. Task-owned: k_live/fir_hist. */
@@ -85,8 +82,8 @@ static unsigned fir_head = 0;                      /* task-owned circular idx */
  * INFO? field eq_kernel_src. */
 extern volatile int32_t  csd_k_word[CSD_KERNEL_MAX_TAPS]; /* host-composed kernel; defined in csd_dsp_store.c (.dp.bss.large) */
 #define k_word csd_k_word
-static volatile unsigned k_id    = CSD_KERNEL_ID_BIQUAD;
-static volatile unsigned k_taps  = 5;
+static volatile unsigned k_id    = CSD_KERNEL_ID_FIR;
+static volatile unsigned k_taps  = 1;
 static volatile unsigned k_width = CSD_KERNEL_WIDTH_BITS;
 static volatile unsigned k_q     = CSD_KERNEL_Q_SHIFT;
 static volatile unsigned k_en;          /* 1 = override in force               */
@@ -109,10 +106,19 @@ extern unsigned g_csd_bq_cfg_calls, g_csd_bq_clear_calls;
  * cannot drift apart. Unknown id, wrong taps, wrong width, wrong q, or a
  * length that does not match the header are all rejected at the aperture
  * BEFORE any state moves: the store never sees an invalid image. */
+unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps)
+{
+    if (id == CSD_KERNEL_ID_FIR)     return taps;
+    if (id == CSD_KERNEL_ID_FIR_COS) return (taps + 1u) / 2u;
+    if (id == CSD_KERNEL_ID_FIR_SIN) return taps / 2u;
+    return 0u;
+}
+
 unsigned csd_dsp_kernel_max_taps_for(unsigned id)
 {
-    if (id == CSD_KERNEL_ID_BIQUAD) return 5u;
-    if (id == CSD_KERNEL_ID_FIR)    return CSD_KERNEL_FIR_TAPS;
+    if (id == CSD_KERNEL_ID_FIR || id == CSD_KERNEL_ID_FIR_COS ||
+        id == CSD_KERNEL_ID_FIR_SIN)
+        return CSD_KERNEL_FIR_TAPS;
     return 0u;                              /* unknown kernel object */
 }
 unsigned csd_dsp_kernel_container_max_taps(void) { return CSD_KERNEL_MAX_TAPS; }
@@ -142,11 +148,10 @@ static const unsigned fir_limit_idx[CSD_BQ_NUM_RATES] = {
 
 unsigned csd_dsp_kernel_rate_limit(unsigned id)
 {
-    if (id == CSD_KERNEL_ID_BIQUAD) return 5u;      /* structural, not budgeted */
-    if (id != CSD_KERNEL_ID_FIR)    return 0u;
-    /* Owner directive 2026-11-30: per-rate artificial FIR limit removed;
-     * EQ FIR runs on XS3 VPU (filter_fir_s32) up to CSD_KERNEL_FIR_TAPS. */
-    return CSD_KERNEL_FIR_TAPS;
+    if (id == CSD_KERNEL_ID_FIR || id == CSD_KERNEL_ID_FIR_COS ||
+        id == CSD_KERNEL_ID_FIR_SIN)
+        return CSD_KERNEL_FIR_TAPS;
+    return 0u;
 }
 
 /* The stream rate the current limit was derived for, for FORMat?. */
@@ -167,7 +172,7 @@ static unsigned kernel_taps_legal(unsigned id, unsigned tp)
 {
     const unsigned cap = csd_dsp_kernel_max_taps_for(id);
     if (cap == 0u || tp == 0u || tp > cap) return 0u;
-    if (id == CSD_KERNEL_ID_BIQUAD) return tp == 5u;
+    if (id == CSD_KERNEL_ID_FIR_SIN && tp < 2u) return 0u;
     return tp <= csd_dsp_kernel_rate_limit(id);
 }
 unsigned csd_dsp_kernel_taps_legal(unsigned id, unsigned tp);   /* csd_dsp.h */
@@ -196,12 +201,13 @@ void csd_dsp_bq_config(int rate_idx)
     for (unsigned tries = 0; tries < 4u && !good; tries++) {
         s = k_seq;
         en = k_en; rt = k_rate; id = k_id; tp = k_taps; wd = k_width; qq = k_q;
-        if (tp > CSD_KERNEL_MAX_TAPS) continue;      /* impossible; belt */
-        for (unsigned i = 0; i < tp; i++) k_live[i] = k_word[i];
+        const unsigned pw = csd_dsp_kernel_payload_words(id, tp);
+        if (tp > CSD_KERNEL_MAX_TAPS || pw > CSD_KERNEL_MAX_TAPS) continue;
+        for (unsigned i = 0; i < pw; i++) k_live[i] = k_word[i];
         if (k_seq != s || k_en != en || k_rate != rt || k_id != id ||
             k_taps != tp || k_width != wd || k_q != qq) continue;
         good = 1u;
-        for (unsigned i = 0; i < tp; i++)
+        for (unsigned i = 0; i < pw; i++)
             if (k_word[i] != k_live[i]) { good = 0u; break; }
     }
     if (good && en && rt == ri && wd == CSD_KERNEL_WIDTH_BITS &&
@@ -209,35 +215,36 @@ void csd_dsp_bq_config(int rate_idx)
         kernel_taps_legal(id, tp) && tp != 0u) {
         k_engine = id;
         k_live_taps = tp;
-        if (id == CSD_KERNEL_ID_BIQUAD) {
-            bq_c = k_live;
-            bq_lsh = CSD_BQ_HOST_LSH;
+        /* Half-kernel mirror expansion at config time so all 3 IDs run on
+         * the single fused XS3 VPU filter_fir_s32() (no sym_sum RAM round-trip). */
+        if (id == CSD_KERNEL_ID_FIR_COS) {
+            const unsigned M = tp >> 1u;
+            for (unsigned i = 0; i < M; i++) k_live[tp - 1u - i] = k_live[i];
+        } else if (id == CSD_KERNEL_ID_FIR_SIN) {
+            const unsigned M = tp >> 1u;
+            for (unsigned i = 0; i < M; i++) k_live[tp - 1u - i] = -k_live[i];
+            if (tp & 1u) k_live[M] = 0;
         }
         k_src = 1u;
     } else {
-        bq_c = csd_dsp_bq_rates[ri].coeffs;   /* shipped default (unity) */
-        bq_lsh = csd_dsp_bq_rates[ri].lsh;
-        k_engine = CSD_KERNEL_ID_BIQUAD;
-        k_live_taps = 5u;
+        k_engine = CSD_KERNEL_ID_FIR;
+        k_live_taps = 1u;
+        k_live[0] = (1 << 30); /* shipped default: 1-tap unity FIR */
         k_src = 0u;
     }
-    memset(bq_state, 0, sizeof bq_state);
-    if (k_engine == CSD_KERNEL_ID_FIR) {
-        memset(fir_hist, 0, sizeof fir_hist);
-        filter_fir_s32_init(&fir_vpu[0], fir_hist[0], k_live_taps, k_live, 0);
-        filter_fir_s32_init(&fir_vpu[1], fir_hist[1], k_live_taps, k_live, 0);
-    }
+    memset(fir_hist, 0, sizeof fir_hist);
+    filter_fir_s32_init(&fir_vpu[0], fir_hist[0], k_live_taps, k_live, 0);
+    filter_fir_s32_init(&fir_vpu[1], fir_hist[1], k_live_taps, k_live, 0);
     memset(fir_hist, 0, sizeof fir_hist);
     fir_head = 0u;
     bq_ready = 1;
 #ifdef CSD_DSP_DEBUG
-    printf("CSDHQ: config rate=%u engine=%u taps=%u lsh=%d c=[%d,%d,%d,%d,%d]\n",
-           csd_dsp_bq_rates[ri].rate, k_engine, k_live_taps, (int)bq_lsh,
-           (int)bq_c[0], (int)bq_c[1], (int)bq_c[2], (int)bq_c[3], (int)bq_c[4]);
+    printf("CSDHQ: config rate=%u engine=%u taps=%u\n",
+           csd_dsp_bq_rates[ri].rate, k_engine, k_live_taps);
 #endif
 }
 
-void csd_dsp_bq_clear(void) { bq_ready = 0; bq_c = 0; k_src = 0u;
+void csd_dsp_bq_clear(void) { bq_ready = 0; k_src = 0u;
 #ifdef CSD_EQ_DIAG_WITNESS
     g_csd_bq_clear_calls++;
 #endif
@@ -263,7 +270,8 @@ static const int32_t *coef_default_for(unsigned rate_idx)
 void csd_dsp_kernel_publish(unsigned id, unsigned taps, const int32_t *coef)
 {
     const unsigned rt = csd_eq_cfg_idx_get();
-    for (unsigned i = 0; i < taps; i++) k_word[i] = coef[i];
+    const unsigned pw = csd_dsp_kernel_payload_words(id, taps);
+    for (unsigned i = 0; i < pw; i++) k_word[i] = coef[i];
     k_id = id; k_taps = taps;
     k_width = CSD_KERNEL_WIDTH_BITS; k_q = CSD_KERNEL_Q_SHIFT;
     k_rate = rt;
@@ -295,8 +303,8 @@ int32_t csd_dsp_bq_coef_read(unsigned idx)
 
 unsigned csd_dsp_bq_coef_seq(void)       { return k_seq; }
 unsigned csd_dsp_bq_diag_kernel_src(void) { return k_src; }
-unsigned csd_dsp_kernel_request_id(void)   { return k_en ? k_id : CSD_KERNEL_ID_BIQUAD; }
-unsigned csd_dsp_kernel_request_taps(void) { return k_en ? k_taps : 5u; }
+unsigned csd_dsp_kernel_request_id(void)   { return k_en ? k_id : CSD_KERNEL_ID_FIR; }
+unsigned csd_dsp_kernel_request_taps(void) { return k_en ? k_taps : 1u; }
 unsigned csd_dsp_kernel_request_en(void)   { return k_en; }
 
 /* Witnesses for the 384 kHz left-channel EQ fault (2026-11-10). Globals are
@@ -330,24 +338,8 @@ unsigned g_csd_bq_clear_calls;   /* bq_clear invocations */
 void csd_dsp_bq_frame(unsigned s[2])
 {
     if (!bq_ready) return;
-    if (k_engine == CSD_KERNEL_ID_FIR) {
-        /* 2026-11-30: XS3 VPU-accelerated FIR (lib_xcore_math filter_fir_s32,
-         * 8-wide 32-bit vlmacc, native Q1.30 with shift=0). */
-        for (unsigned ch = 0; ch < 2; ch++) {
-#ifdef CSD_EQ_DIAG_WITNESS
-            g_csd_bq_calls[ch]++;
-            g_csd_bq_in_or[ch]  |= s[ch];
-            g_csd_bq_in_last[ch] = s[ch];
-            if (s[ch]) g_csd_bq_in_nz[ch]++;
-#endif
-            s[ch] = (unsigned)filter_fir_s32(&fir_vpu[ch], (int32_t)s[ch]);
-#ifdef CSD_EQ_DIAG_WITNESS
-            g_csd_bq_out_last[ch] = s[ch];
-            g_csd_bq_out_or[ch] |= s[ch];
-#endif
-        }
-        return;
-    }
+    /* All 3 kernel IDs (1:fir, 2:fir_cos, 3:fir_sin) run on the single fused
+     * XS3 VPU filter_fir_s32 (8-wide 32-bit vlmacc, native Q1.30). */
     for (unsigned ch = 0; ch < 2; ch++) {
 #ifdef CSD_EQ_DIAG_WITNESS
         g_csd_bq_calls[ch]++;
@@ -355,9 +347,7 @@ void csd_dsp_bq_frame(unsigned s[2])
         g_csd_bq_in_last[ch] = s[ch];
         if (s[ch]) g_csd_bq_in_nz[ch]++;
 #endif
-        /* Vendor VPU-accelerated biquad (owner directive 2026-11-30). */
-        s[ch] = (unsigned)adsp_biquad((int32_t)s[ch], (q2_30 *)bq_c,
-                                      bq_state[ch], (left_shift_t)bq_lsh);
+        s[ch] = (unsigned)filter_fir_s32(&fir_vpu[ch], (int32_t)s[ch]);
 #ifdef CSD_EQ_DIAG_WITNESS
         g_csd_bq_out_last[ch] = s[ch];
         g_csd_bq_out_or[ch] |= s[ch];
