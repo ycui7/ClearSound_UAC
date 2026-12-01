@@ -37,8 +37,8 @@ SRC                                     ; software sample-rate converter
   :WIRERate?                            ; "in_hz,out_hz"
   :LATency?                             ; D in wire samples
   :KERnel     <b64>     | :KERnel?      ; single-cmd container set/get
-  :KERnel:LOAD <taps>,<off>,<cnt>,"<b64>" ; chunked upload (commits on off+cnt==taps)
-  :KERnel:READ? <off>,<cnt>             ; chunked download -> "<taps>,<off>,<cnt>,<b64>"
+  :KERnel:LOAD <total_taps>,<offset>,<length>,"<b64>" ; chunked upload (commits on offset+length==total_taps)
+  :KERnel:READ? <offset>,<length>       ; chunked download -> "<total_taps>,<offset>,<length>,<b64>"
   :KERnel:MAX? [<rate_hz>]              ; max allowed taps & coeffs (current or given fs)
   :KERnel:FORMat?                       ; container description
   :KERnel:DEFault               (action)
@@ -48,8 +48,8 @@ EQ                                      ; VPU filter_fir_s32() inline FIR EQ
   :LENgth     <n>       | :LENgth?      ; filter length set/get
   :DELay?                               ; (len-1)/2
   :KERnel     <b64>     | :KERnel?      ; single-cmd container set/get
-  :KERnel:LOAD <taps>,<off>,<cnt>,"<b64>" ; chunked upload (commits on off+cnt==taps)
-  :KERnel:READ? <off>,<cnt>             ; chunked download -> "<taps>,<off>,<cnt>,<b64>"
+  :KERnel:LOAD <total_taps>,<offset>,<length>,"<b64>" ; chunked upload (commits on offset+length==total_taps)
+  :KERnel:READ? <offset>,<length>       ; chunked download -> "<total_taps>,<offset>,<length>,<b64>"
   :KERnel:MAX? [<rate_hz>]              ; max allowed taps & coeffs (current or given fs)
   :KERnel:FORMat?                       ; container & per-rate table description
   :KERnel:DEFault               (action)
@@ -137,9 +137,9 @@ proof, SRC ON at 48/96/192 kHz, native at 384 kHz):
 - **Query max size**: `EQ:KERnel:MAX? [<rate_hz>]` →
   `rate_hz=<hz>,fir_taps=<N>,fir_coeffs=<N>` (defaults to the active stream
   rate if `<rate_hz>` is omitted; returns `-224` for `<= 0`).
-- **Chunked upload**: `EQ:KERnel:LOAD <total_taps>,<offset>,<count>,"<b64>"`
+- **Chunked upload (`EQ` and `SRC`)**: `{EQ|SRC}:KERnel:LOAD <total_taps>,<offset>,<length>,"<b64>"`
   (e.g. 256 taps/chunk). Chunks stage into `kstage[]` and commit atomically
-  when `offset + count == total_taps`. Out-of-range `total_taps` for the
+  when `offset + length == total_taps`. Out-of-range `total_taps` for the
   active sample rate is rejected with `-224`.
-- **Chunked readback**: `EQ:KERnel:READ? <offset>,<count>` (up to 512
-  taps/chunk) → `<total_taps>,<offset>,<count>,<b64>`.
+- **Chunked readback (`EQ` and `SRC`)**: `{EQ|SRC}:KERnel:READ? <offset>,<length>` (up to 512
+  taps/chunk) → `<total_taps>,<offset>,<length>,<b64>`.
