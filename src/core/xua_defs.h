@@ -20,7 +20,8 @@
 
 /* Port defines - items missing from XN file */
 #define PORT_I2S_DAC0      PORT_I2S_DAC_DATA /* Name conversion from XN file */
-#define PORT_I2S_ADC0      PORT_I2S_ADC_DATA /* Name conversion From XN file */
+/* Route hard-wired loopback pin 32 (ADC1 / XS1_PORT_1F) to USB mic channel */
+#define PORT_I2S_ADC0      PORT_I2S_ADC_DATA_1
 /* Second ADC data input (pin 32, X1D13/1F). The loopback rework jumps DAC data
  * to this pin, so the tap can read transmitted words back from a pin instead of
  * copying them in firmware. Declared as its own port on purpose: adding it to

@@ -1169,7 +1169,7 @@ csd_mb_note_dac_sample(0u, CSD_NODE_PREDSP, (int)sampsFromUsbToAudio[0]);
      * mode 2 skips the mirror overwrite so the words the audiohub port
      * decimator published from ADC1 reach the host untouched. REVERT with
      * the echo block. */
-    if (csd_feed_owner && g_csd_src_echo_mode != 2u)   /* EXPERIMENT 11.11.34 DUAL ECHO: even frames
+    if (0 && csd_feed_owner && g_csd_src_echo_mode != 2u)   /* EXPERIMENT 11.11.34 DUAL ECHO: even frames
                            * carry the feed-IN pair (what csd_src_feed
                            * received), odd frames the last committed pop
                            * pair (what csd_src_slot emitted). REVERT. */
