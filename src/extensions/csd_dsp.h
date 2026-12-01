@@ -52,8 +52,10 @@ unsigned csd_dsp_get_preset(void);
  *  except restore (also the audio thread, on a real rate change) and
  *  coef_seq (EQ task poll). */
 #define CSD_KERNEL_ID_FIR      1u    /* general N-tap FIR, payload = N words  */
-#define CSD_KERNEL_ID_FIR_COS  2u    /* even/cosine symmetric FIR, ceil(N/2)  */
-#define CSD_KERNEL_ID_FIR_SIN  3u    /* odd/sine antisymmetric FIR, floor(N/2)*/
+/* Disabled: XS3 VPU filter_fir_s32() is faster unfolded than symmetric folding.
+ * #define CSD_KERNEL_ID_FIR_COS  2u    // even/cosine symmetric FIR, ceil(N/2)
+ * #define CSD_KERNEL_ID_FIR_SIN  3u    // odd/sine antisymmetric FIR, floor(N/2)
+ */
 unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps);
 #define CSD_KERNEL_HDR_BYTES  12u
 #define CSD_KERNEL_WIDTH_BITS 32u
@@ -98,24 +100,26 @@ unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps);
 #endif
 #define CSD_KERNEL_MAX_TAPS CSD_KERNEL_FIR_TAPS
 
-/* Measured per-rate FIR ceilings (largest tap count whose measured worst-frame
- * burst stays inside CSD_KERNEL_FIR_BUDGET_FRACTION of the frame period). Each
- * tier is measured at the FASTER member of the family, so applying it to the
+/* Measured per-rate VPU filter_fir_s32() ceilings (acoustic loopback verified
+ * with -6 dB gain proof, SRC ON at 48/96/192 kHz, native at 384 kHz). Each
+ * tier is measured at the FASTER member of its family, so applying it to the
  * slower one (44.1k under 48k, 352.8k under 384k) is conservative. */
-#define CSD_KERNEL_FIR_TAPS_AT_48   128u
-#define CSD_KERNEL_FIR_TAPS_AT_96    64u
-#define CSD_KERNEL_FIR_TAPS_AT_192   32u
-#define CSD_KERNEL_FIR_TAPS_AT_384   16u
+#define CSD_KERNEL_FIR_TAPS_AT_48   2048u
+#define CSD_KERNEL_FIR_TAPS_AT_96    768u
+#define CSD_KERNEL_FIR_TAPS_AT_192   192u
+#define CSD_KERNEL_FIR_TAPS_AT_384   192u
 
 void csd_dsp_kernel_publish(unsigned id, unsigned taps, const int32_t *coef);
 unsigned csd_dsp_kernel_max_taps_for(unsigned id);   /* 0 = unknown target   */
-/* Legal tap count for the CURRENT stream rate: the aperture's ceiling. The
- * physical ceiling is csd_dsp_kernel_max_taps_for(); a container between the
- * two is well-formed but cannot be computed in the frame budget, and the
- * aperture refuses it with -222 rather than adopt a kernel that would overrun
- * the EQ task. Both are derived from the table above -- FORMat? publishes
- * them, so validator, store and descriptor cannot drift. */
+/* Legal tap count for the CURRENT stream rate (or an explicit rate_hz): the
+ * aperture's ceiling. The physical ceiling is csd_dsp_kernel_max_taps_for();
+ * a container between the two is well-formed but cannot be computed in the
+ * frame budget, and the aperture refuses it with -222 rather than adopt a
+ * kernel that would overrun the EQ task. Both are derived from the table above
+ * -- FORMat? and MAX? publish them, so validator, store and descriptor cannot
+ * drift. */
 unsigned csd_dsp_kernel_rate_limit(unsigned id);
+unsigned csd_dsp_kernel_rate_limit_for_hz(unsigned id, unsigned rate_hz);
 unsigned csd_dsp_kernel_rate_limit_rate_hz(void);    /* rate the limit is for  */
 unsigned csd_dsp_kernel_taps_legal(unsigned id, unsigned tp); /* both gates    */
 unsigned csd_dsp_kernel_container_max_taps(void);

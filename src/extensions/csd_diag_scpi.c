@@ -786,14 +786,14 @@ static SCPI_FPTR_CMD scpi_result_t coef_set(scpi_t *context)
 }
 
 /* Chunked kernel upload (2026-11-30):
- *   EQ:KERnel:LOAD <id>,<total_taps>,<offset>,<count>,"<b64>"
+ *   EQ:KERnel:LOAD <total_taps>,<offset>,<count>,"<b64>"
  * Stages chunks into kstage + CSD_KERNEL_HDR_BYTES; commits atomically when
- * offset + count == csd_dsp_kernel_payload_words(id, total_taps). */
+ * offset + count == total_taps. */
 static SCPI_FPTR_CMD scpi_result_t coef_chunk_set(scpi_t *context)
 {
-    uint32_t id = 0, taps = 0, offset = 0, count = 0;
-    if (!SCPI_ParamUInt32(context, &id, TRUE) ||
-        !SCPI_ParamUInt32(context, &taps, TRUE) ||
+    const uint32_t id = CSD_KERNEL_ID_FIR;
+    uint32_t taps = 0, offset = 0, count = 0;
+    if (!SCPI_ParamUInt32(context, &taps, TRUE) ||
         !SCPI_ParamUInt32(context, &offset, TRUE) ||
         !SCPI_ParamUInt32(context, &count, TRUE)) {
         return SCPI_RES_ERR;
@@ -835,7 +835,7 @@ static SCPI_FPTR_CMD scpi_result_t coef_chunk_set(scpi_t *context)
 
 /* Chunked kernel download (2026-11-30):
  *   EQ:KERnel:READ? <offset>,<count>
- * Replies: <id>,<total_taps>,<offset>,<count>,<b64> */
+ * Replies: <total_taps>,<offset>,<count>,<b64> */
 static SCPI_FPTR_CMD scpi_result_t coef_chunk_q(scpi_t *context)
 {
     uint32_t offset = 0, count = 0;
@@ -853,7 +853,7 @@ static SCPI_FPTR_CMD scpi_result_t coef_chunk_q(scpi_t *context)
     int32_t *w = (int32_t *)(void *)(kstage + CSD_KERNEL_HDR_BYTES);
     for (unsigned i = 0; i < count; i++) w[i] = csd_dsp_bq_coef_read(offset + i);
     char hdr[48];
-    int hlen = snprintf(hdr, sizeof hdr, "%u,%u,%u,%u,", id, taps, offset, count);
+    int hlen = snprintf(hdr, sizeof hdr, "%u,%u,%u,", taps, (unsigned)offset, (unsigned)count);
     if (hlen <= 0 || (size_t)hlen >= sizeof hdr) {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
@@ -941,7 +941,8 @@ static SCPI_FPTR_CMD scpi_result_t coef_format_q(scpi_t *context)
     static const char mid1[] = ",container_taps=";
     static const char mid2[] = ",max_payload_bytes=";
     static const char mid3[] = ",max_b64_chars=";
-    static const char mid4[] = ",targets=1:fir|2:fir_cos|3:fir_sin,max=";
+    static const char mid4[] = ",targets=1:fir,max=";
+    /* Disabled symmetry targets: ",targets=1:fir|2:fir_cos|3:fir_sin,max=" */
     static const char mid5[] = ",recv_cmd_limit=";
     static const char mid6[] = ",reply_limit=";
     /* Per-rate ceiling (2026-11-10): what the aperture will ACCEPT for the
@@ -978,6 +979,53 @@ static SCPI_FPTR_CMD scpi_result_t coef_format_q(scpi_t *context)
     KAPP(midC); KNUM(CSD_KERNEL_FIR_TAPS_AT_384);
 #undef KAPP
 #undef KNUM
+    out[o] = 0;
+    SCPI_ResultCharacters(context, out, (int)o);
+    return SCPI_RES_OK;
+}
+
+/* EQ:KERnel:MAX? [<rate_hz>]
+ * Returns the maximum allowed kernel size (taps and upload payload words) for
+ * asymmetric FIR (id=1), cosine-symmetric FIR (id=2), and sine-symmetric FIR
+ * (id=3) at the current stream sample rate, or at an explicit <rate_hz>. */
+static SCPI_FPTR_CMD scpi_result_t coef_max_q(scpi_t *context)
+{
+    int32_t req_hz = 0;
+    unsigned hz;
+    if (SCPI_ParamInt32(context, &req_hz, FALSE)) {
+        if (req_hz <= 0) {
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            return SCPI_RES_ERR;
+        }
+        hz = (unsigned)req_hz;
+    } else {
+        hz = csd_dsp_kernel_rate_limit_rate_hz();
+        if (hz == 0u) hz = 384000u;
+    }
+
+    const unsigned t_fir = csd_dsp_kernel_rate_limit_for_hz(CSD_KERNEL_ID_FIR, hz);
+    const unsigned w_fir = csd_dsp_kernel_payload_words(CSD_KERNEL_ID_FIR, t_fir);
+    /* Disabled symmetry modes:
+     * const unsigned t_cos = csd_dsp_kernel_rate_limit_for_hz(CSD_KERNEL_ID_FIR_COS, hz);
+     * const unsigned t_sin = csd_dsp_kernel_rate_limit_for_hz(CSD_KERNEL_ID_FIR_SIN, hz);
+     * const unsigned w_cos = csd_dsp_kernel_payload_words(CSD_KERNEL_ID_FIR_COS, t_cos);
+     * const unsigned w_sin = csd_dsp_kernel_payload_words(CSD_KERNEL_ID_FIR_SIN, t_sin);
+     */
+
+    static char out[160];
+    unsigned o = 0, n;
+#define MAPP(s) do { for (const char *q_ = (s); *q_; q_++) out[o++] = *q_; } while (0)
+#define MNUM(v) do { n = fmt_u32((v), out + o, sizeof out - o - 1u); o += n; } while (0)
+    MAPP("rate_hz=");        MNUM(hz);
+    MAPP(",fir_taps=");      MNUM(t_fir);
+    MAPP(",fir_coeffs=");    MNUM(w_fir);
+    /* MAPP(",fir_cos_taps=");  MNUM(t_cos);
+     * MAPP(",fir_cos_coeffs="); MNUM(w_cos);
+     * MAPP(",fir_sin_taps=");  MNUM(t_sin);
+     * MAPP(",fir_sin_coeffs="); MNUM(w_sin);
+     */
+#undef MAPP
+#undef MNUM
     out[o] = 0;
     SCPI_ResultCharacters(context, out, (int)o);
     return SCPI_RES_OK;
@@ -3665,6 +3713,7 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "EQ:KERnel:LOAD",          .callback = coef_chunk_set },
     { .pattern = "EQ:KERnel:READ?",         .callback = coef_chunk_q },
     { .pattern = "EQ:KERnel:FORMat?",       .callback = coef_format_q },
+    { .pattern = "EQ:KERnel:MAX?",          .callback = coef_max_q },
     { .pattern = "EQ:KERnel:DEFault",       .callback = coef_default },
 
     { .pattern = "MIX:GAIN:USB",            .callback = mixer_gain_host },

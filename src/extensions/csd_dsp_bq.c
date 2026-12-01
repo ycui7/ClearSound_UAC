@@ -109,49 +109,62 @@ extern unsigned g_csd_bq_cfg_calls, g_csd_bq_clear_calls;
 unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps)
 {
     if (id == CSD_KERNEL_ID_FIR)     return taps;
-    if (id == CSD_KERNEL_ID_FIR_COS) return (taps + 1u) / 2u;
-    if (id == CSD_KERNEL_ID_FIR_SIN) return taps / 2u;
+    /* Disabled (unfolded VPU filter_fir_s32() is faster than symmetric folding):
+     * if (id == CSD_KERNEL_ID_FIR_COS) return (taps + 1u) / 2u;
+     * if (id == CSD_KERNEL_ID_FIR_SIN) return taps / 2u;
+     */
     return 0u;
 }
 
 unsigned csd_dsp_kernel_max_taps_for(unsigned id)
 {
-    if (id == CSD_KERNEL_ID_FIR || id == CSD_KERNEL_ID_FIR_COS ||
-        id == CSD_KERNEL_ID_FIR_SIN)
+    if (id == CSD_KERNEL_ID_FIR
+        /* || id == CSD_KERNEL_ID_FIR_COS || id == CSD_KERNEL_ID_FIR_SIN */)
         return CSD_KERNEL_FIR_TAPS;
     return 0u;                              /* unknown kernel object */
 }
 unsigned csd_dsp_kernel_container_max_taps(void) { return CSD_KERNEL_MAX_TAPS; }
 
-/* ---- measured per-rate FIR ceiling (2026-11-10) -----------------------
- * Indexed by the DSP rate index (csd_dsp_bq_rates[]: 0:44100 1:48000 2:88200
- * 3:96000 4:176400 5:192000 6:352800 7:384000). Every tier is MEASURED at the
- * faster member of its family (see the header block in csd_dsp.h), so the
- * 44.1 kHz column inherits the 48 kHz number and 352.8 kHz the 384 kHz one --
- * both have a LONGER frame period than the rate the limit was measured at, so
- * the inheritance errs safe. An unindexed rate gets the tightest tier.
+/* ---- measured per-rate FIR ceiling (2026-11-30) -----------------------
+ * Every tier is MEASURED at the faster member of its family (see the header
+ * block in csd_dsp.h), so the 44.1 kHz family inherits the 48 kHz tier and
+ * 352.8 kHz inherits 384 kHz -- both have a longer frame period than the
+ * measured rate, so the inheritance errs safe.
  *
- * CSD_KERNEL_RATE_LIMITS_OFF exists only for the bench measurement build that
- * produced the table: with it the aperture admits any container up to the
- * physical ceiling, which is the only way to MEASURE a kernel the shipped
- * image would refuse. Never define it in a shipping build. */
-static const unsigned fir_limit_idx[CSD_BQ_NUM_RATES] = {
-    CSD_KERNEL_FIR_TAPS_AT_48,   /* 44100  (tier measured at 48000)  */
-    CSD_KERNEL_FIR_TAPS_AT_48,   /* 48000                             */
-    CSD_KERNEL_FIR_TAPS_AT_96,   /* 88200  (tier measured at 96000)  */
-    CSD_KERNEL_FIR_TAPS_AT_96,   /* 96000                             */
-    CSD_KERNEL_FIR_TAPS_AT_192,  /* 176400 (tier measured at 192000) */
-    CSD_KERNEL_FIR_TAPS_AT_192,  /* 192000                            */
-    CSD_KERNEL_FIR_TAPS_AT_384,  /* 352800 (tier measured at 384000) */
-    CSD_KERNEL_FIR_TAPS_AT_384,  /* 384000                            */
-};
+ * CSD_KERNEL_RATE_LIMITS_OFF exists only for bench measurement builds: with
+ * it the aperture admits any container up to the physical ceiling. Never
+ * define it in a shipping build. */
+
+unsigned csd_dsp_kernel_rate_limit_for_hz(unsigned id, unsigned rate_hz)
+{
+    unsigned lim;
+    if (rate_hz <= 48000u)       lim = CSD_KERNEL_FIR_TAPS_AT_48;
+    else if (rate_hz <= 96000u)  lim = CSD_KERNEL_FIR_TAPS_AT_96;
+    else if (rate_hz <= 192000u) lim = CSD_KERNEL_FIR_TAPS_AT_192;
+    else                         lim = CSD_KERNEL_FIR_TAPS_AT_384;
+
+    if (id == CSD_KERNEL_ID_FIR /* || id == CSD_KERNEL_ID_FIR_COS */)
+        return lim;
+    /* if (id == CSD_KERNEL_ID_FIR_SIN)
+     *     return (lim > 0u) ? (lim - 1u) : 0u; // odd sine symmetry (Type III)
+     */
+    return 0u;
+}
 
 unsigned csd_dsp_kernel_rate_limit(unsigned id)
 {
-    if (id == CSD_KERNEL_ID_FIR || id == CSD_KERNEL_ID_FIR_COS ||
-        id == CSD_KERNEL_ID_FIR_SIN)
+#ifdef CSD_KERNEL_RATE_LIMITS_OFF
+    if (id == CSD_KERNEL_ID_FIR /* || id == CSD_KERNEL_ID_FIR_COS */)
         return CSD_KERNEL_FIR_TAPS;
+    /* if (id == CSD_KERNEL_ID_FIR_SIN)
+     *     return CSD_KERNEL_FIR_TAPS - 1u;
+     */
     return 0u;
+#else
+    const unsigned i = csd_eq_cfg_idx_get();
+    const unsigned hz = (i < CSD_BQ_NUM_RATES) ? csd_dsp_bq_rates[i].rate : 384000u;
+    return csd_dsp_kernel_rate_limit_for_hz(id, hz);
+#endif
 }
 
 /* The stream rate the current limit was derived for, for FORMat?. */
@@ -172,7 +185,7 @@ static unsigned kernel_taps_legal(unsigned id, unsigned tp)
 {
     const unsigned cap = csd_dsp_kernel_max_taps_for(id);
     if (cap == 0u || tp == 0u || tp > cap) return 0u;
-    if (id == CSD_KERNEL_ID_FIR_SIN && tp < 2u) return 0u;
+    /* if (id == CSD_KERNEL_ID_FIR_SIN && tp < 2u) return 0u; */
     return tp <= csd_dsp_kernel_rate_limit(id);
 }
 unsigned csd_dsp_kernel_taps_legal(unsigned id, unsigned tp);   /* csd_dsp.h */
@@ -215,16 +228,16 @@ void csd_dsp_bq_config(int rate_idx)
         kernel_taps_legal(id, tp) && tp != 0u) {
         k_engine = id;
         k_live_taps = tp;
-        /* Half-kernel mirror expansion at config time so all 3 IDs run on
-         * the single fused XS3 VPU filter_fir_s32() (no sym_sum RAM round-trip). */
-        if (id == CSD_KERNEL_ID_FIR_COS) {
-            const unsigned M = tp >> 1u;
-            for (unsigned i = 0; i < M; i++) k_live[tp - 1u - i] = k_live[i];
-        } else if (id == CSD_KERNEL_ID_FIR_SIN) {
-            const unsigned M = tp >> 1u;
-            for (unsigned i = 0; i < M; i++) k_live[tp - 1u - i] = -k_live[i];
-            if (tp & 1u) k_live[M] = 0;
-        }
+        /* Disabled: half-kernel mirror expansion for symmetric FIR (id=2, 3):
+         * if (id == CSD_KERNEL_ID_FIR_COS) {
+         *     const unsigned M = tp >> 1u;
+         *     for (unsigned i = 0; i < M; i++) k_live[tp - 1u - i] = k_live[i];
+         * } else if (id == CSD_KERNEL_ID_FIR_SIN) {
+         *     const unsigned M = tp >> 1u;
+         *     for (unsigned i = 0; i < M; i++) k_live[tp - 1u - i] = -k_live[i];
+         *     if (tp & 1u) k_live[M] = 0;
+         * }
+         */
         k_src = 1u;
     } else {
         k_engine = CSD_KERNEL_ID_FIR;
