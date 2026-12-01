@@ -40,12 +40,15 @@ SRC                                     ; software sample-rate converter
   :KERnel:FORMat?                       ; container description
   :KERnel:DEFault               (action)
 
-EQ
+EQ                                      ; VPU filter_fir_s32() inline FIR EQ
   :STATe      0|1       | :STATe?       ; enable
   :LENgth     <n>       | :LENgth?      ; filter length set/get
   :DELay?                               ; (len-1)/2
-  :KERnel     <b64>     | :KERnel?      ; coefficient set/get
-  :KERnel:FORMat?
+  :KERnel     <b64>     | :KERnel?      ; single-cmd container set/get
+  :KERnel:LOAD <taps>,<off>,<cnt>,"<b64>" ; chunked upload (commits on off+cnt==taps)
+  :KERnel:READ? <off>,<cnt>             ; chunked download -> "<taps>,<off>,<cnt>,<b64>"
+  :KERnel:MAX? [<rate_hz>]              ; max allowed taps & coeffs (current or given fs)
+  :KERnel:FORMat?                       ; container & per-rate table description
   :KERnel:DEFault               (action)
 
 MIX
@@ -110,3 +113,30 @@ also used for pinned features on a release image) · `-113` undefined header
 (release-stripped command) · `-200` hardware cannot answer (dead I2C read-back).
 A pinned feature answers its query truthfully and refuses its set with `-221` —
 accept-but-noop is forbidden.
+
+## EQ FIR Kernel Limits & Chunked Transport (2026-11-30)
+
+The inline EQ executes a single general FIR kernel (`id=1`, `fir`) on the XS3
+VPU via `filter_fir_s32()` (`lib_xcore_math`). Coefficients are little-endian
+signed `int32` in Q30 (`1.0 = 0x40000000`). Compute scales linearly with the
+active `total_taps` loaded (e.g. loading 512 taps computes 512 taps).
+
+Measured hardware ceilings (verified via acoustic loopback with −6 dB gain
+proof, SRC ON at 48/96/192 kHz, native at 384 kHz):
+
+| Sample Rate (`fs`) | Max `fir_taps` / `fir_coeffs` |
+| :--- | :---: |
+| **44.1 / 48 kHz** | **2,048** |
+| **88.2 / 96 kHz** | **768** |
+| **176.4 / 192 kHz** | **192** |
+| **352.8 / 384 kHz** | **192** |
+
+- **Query max size**: `EQ:KERnel:MAX? [<rate_hz>]` →
+  `rate_hz=<hz>,fir_taps=<N>,fir_coeffs=<N>` (defaults to the active stream
+  rate if `<rate_hz>` is omitted; returns `-224` for `<= 0`).
+- **Chunked upload**: `EQ:KERnel:LOAD <total_taps>,<offset>,<count>,"<b64>"`
+  (e.g. 256 taps/chunk). Chunks stage into `kstage[]` and commit atomically
+  when `offset + count == total_taps`. Out-of-range `total_taps` for the
+  active sample rate is rejected with `-224`.
+- **Chunked readback**: `EQ:KERnel:READ? <offset>,<count>` (up to 512
+  taps/chunk) → `<total_taps>,<offset>,<count>,<b64>`.
