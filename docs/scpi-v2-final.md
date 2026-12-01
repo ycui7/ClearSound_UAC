@@ -36,7 +36,10 @@ SRC                                     ; software sample-rate converter
   :RATio?                               ; 1|2|4|8, derived from the host rate
   :WIRERate?                            ; "in_hz,out_hz"
   :LATency?                             ; D in wire samples
-  :KERnel     <b64>     | :KERnel?      ; coefficient set/get
+  :KERnel     <b64>     | :KERnel?      ; single-cmd container set/get
+  :KERnel:LOAD <taps>,<off>,<cnt>,"<b64>" ; chunked upload (commits on off+cnt==taps)
+  :KERnel:READ? <off>,<cnt>             ; chunked download -> "<taps>,<off>,<cnt>,<b64>"
+  :KERnel:MAX? [<rate_hz>]              ; max allowed taps & coeffs (current or given fs)
   :KERnel:FORMat?                       ; container description
   :KERnel:DEFault               (action)
 

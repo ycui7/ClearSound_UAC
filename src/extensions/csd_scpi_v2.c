@@ -118,6 +118,9 @@ static int v2_src_lat_q(scpi_t *c)
 
 static int v2_src_kern_set(scpi_t *c)   { (void)c; return v2_notimpl(c, "src-kernel"); }
 static int v2_src_kern_q(scpi_t *c)     { (void)c; return v2_notimpl(c, "src-kernel"); }
+static int v2_src_kern_load(scpi_t *c)  { (void)c; return v2_notimpl(c, "src-kernel"); }
+static int v2_src_kern_read(scpi_t *c)  { (void)c; return v2_notimpl(c, "src-kernel"); }
+static int v2_src_kern_max(scpi_t *c)   { (void)c; return v2_notimpl(c, "src-kernel"); }
 static int v2_src_kern_def(scpi_t *c)   { (void)c; return v2_notimpl(c, "src-kernel"); }
 
 /* -------------------------------------------------------------------- EQ */
@@ -283,9 +286,12 @@ SCPI_FPTR_CMD csd_v2_src_q(scpi_t *c)        { return v2_src_q(c); }
 SCPI_FPTR_CMD csd_v2_src_ratio_q(scpi_t *c)  { return v2_src_ratio_q(c); }
 SCPI_FPTR_CMD csd_v2_src_wirer_q(scpi_t *c)  { return v2_src_wirer_q(c); }
 SCPI_FPTR_CMD csd_v2_src_lat_q(scpi_t *c)    { return v2_src_lat_q(c); }
-SCPI_FPTR_CMD csd_v2_src_kern_set(scpi_t *c) { return v2_src_kern_set(c); }
-SCPI_FPTR_CMD csd_v2_src_kern_q(scpi_t *c)   { return v2_src_kern_q(c); }
-SCPI_FPTR_CMD csd_v2_src_kern_def(scpi_t *c) { return v2_src_kern_def(c); }
+SCPI_FPTR_CMD csd_v2_src_kern_set(scpi_t *c)  { return v2_src_kern_set(c); }
+SCPI_FPTR_CMD csd_v2_src_kern_q(scpi_t *c)    { return v2_src_kern_q(c); }
+SCPI_FPTR_CMD csd_v2_src_kern_load(scpi_t *c) { return v2_src_kern_load(c); }
+SCPI_FPTR_CMD csd_v2_src_kern_read(scpi_t *c) { return v2_src_kern_read(c); }
+SCPI_FPTR_CMD csd_v2_src_kern_max(scpi_t *c)  { return v2_src_kern_max(c); }
+SCPI_FPTR_CMD csd_v2_src_kern_def(scpi_t *c)  { return v2_src_kern_def(c); }
 
 SCPI_FPTR_CMD csd_v2_eq_set(scpi_t *c)       { return v2_eq_set(c); }
 SCPI_FPTR_CMD csd_v2_eq_q(scpi_t *c)         { return v2_eq_q(c); }

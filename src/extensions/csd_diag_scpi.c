@@ -3495,6 +3495,9 @@ SCPI_FPTR_CMD csd_v2_src_wirer_q(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_src_lat_q(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_src_kern_set(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_src_kern_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_load(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_read(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_src_kern_max(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_src_kern_def(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_eq_set(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_eq_q(scpi_t *c);
@@ -3700,6 +3703,9 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "SRC:LATency?",            .callback = csd_v2_src_lat_q },
     { .pattern = "SRC:KERnel",              .callback = csd_v2_src_kern_set },
     { .pattern = "SRC:KERnel?",             .callback = csd_v2_src_kern_q },
+    { .pattern = "SRC:KERnel:LOAD",         .callback = csd_v2_src_kern_load },
+    { .pattern = "SRC:KERnel:READ?",        .callback = csd_v2_src_kern_read },
+    { .pattern = "SRC:KERnel:MAX?",         .callback = csd_v2_src_kern_max },
     { .pattern = "SRC:KERnel:FORMat?",      .callback = coef_format_q },
     { .pattern = "SRC:KERnel:DEFault",      .callback = csd_v2_src_kern_def },
 
