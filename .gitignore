@@ -37,3 +37,4 @@ csd-js-tester/rig/.trim_dfu_expect
 # markdown does not need that protection.
 SINGLE_CALLER_INVENTORY.md
 libexec
+tests/results/

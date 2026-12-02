@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-ClearSound DAC — Unified Qualification Runner
-Runs both:
-  Table 1: Bit-Perfect Wire Loopback (DATA DAC0 -> pin 32 ADC1 -> USB mic hw:4,0)
-  Table 2: Acoustic Loopback (DAC hw:4,0 -> bench mic plughw:3,0)
-Plus 4 trailing negative fault-injection checks after all functional cases PASS.
+ClearSound DAC — Unified Release-Gate Qualification Runner
+Covers all 5 release-gate areas:
+  1. SCPI command, parameter-range, and error-code suite
+  2. Bit-Perfect Wire Loopback (DATA DAC0 -> pin 32 ADC1 -> USB mic hw:4,0)
+  3. Acoustic Loopback (DAC hw:4,0 -> bench mic plughw:3,0) + saved FFT PNGs
+  4. Fault-injection self-tests catching errors in BOTH bit-perfect & acoustic
 """
 import argparse
+import datetime
 import os
 import sys
 
@@ -15,6 +17,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from acoustic import suite as acoustic_suite
 from bitperfect import suite as bp_suite
 from common.scpi import ScpiMidi
+from scpi import suite as scpi_suite
+
+
+def detect_800mhz(stream_path="/proc/asound/card4/stream0"):
+    try:
+        with open(stream_path, "r") as f:
+            txt = f.read()
+        return "384000" in txt
+    except OSError:
+        return True
 
 
 def fmt_cell(res):
@@ -43,25 +55,51 @@ def main():
     ap.add_argument("--dac", default="hw:4,0", help="ALSA device for DAC / ADC1 wire loopback")
     ap.add_argument("--mic", default="plughw:3,0", help="ALSA device for bench acoustic mic")
     ap.add_argument("--midi", default="/dev/snd/midiC4D0", help="Raw MIDI device for SCPI")
-    ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates (default: all 8)")
-    ap.add_argument("--only", choices=["wire", "acoustic"], help="Run only one suite")
+    ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates")
+    ap.add_argument("--only", choices=["scpi", "wire", "acoustic"], help="Run only one suite")
     ap.add_argument("--no-fault-check", action="store_true", help="Skip trailing fault-injection checks")
+    ap.add_argument("--plot-dir", default=None, help="Directory to save acoustic FFT PNGs")
     args = ap.parse_args()
+
+    is_800m = detect_800mhz()
+    clk_label = "800MHz" if is_800m else "600MHz"
+    rates = args.fs if args.fs else (None if is_800m else [44100, 48000, 88200, 96000, 176400, 192000])
+
+    if args.plot_dir:
+        plot_dir = args.plot_dir
+    else:
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        plot_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", f"{ts}_{clk_label}")
+
+    print(f"Detected build clock: **{clk_label}** (SRC={'enabled' if is_800m else 'disabled'})")
 
     scpi = ScpiMidi(args.midi)
     all_ok = True
     try:
         scpi.send("POWER:TIMEout -1")
-        if args.only in (None, "wire"):
-            bp_rows = bp_suite.run_suite(scpi, args.dac, rates=args.fs)
-            all_ok &= print_table("Table 1: Bit-Perfect Wire Loopback (ADC1)", bp_rows)
-        if args.only in (None, "acoustic"):
-            ac_rows = acoustic_suite.run_suite(scpi, args.dac, args.mic, rates=args.fs)
-            all_ok &= print_table("Table 2: Acoustic Loopback (Bench Mic)", ac_rows)
 
-        if all_ok and not args.no_fault_check:
-            print("\n### Negative / Fault-Injection Self-Test (all 4 MUST be caught)\n")
+        if args.only in (None, "scpi"):
+            scpi_res = scpi_suite.run_suite(scpi, src_enabled=is_800m)
+            fails = [r for r in scpi_res if not r[1]]
+            print(f"\n### Table 0: SCPI Commands, Ranges & Error Codes\n")
+            print(f"**Subtotal**: {len(scpi_res) - len(fails)}/{len(scpi_res)} PASSED")
+            for name, _, detail in fails:
+                print(f"- FAIL {name}: {detail}")
+            all_ok &= (len(fails) == 0)
+
+        if args.only in (None, "wire"):
+            bp_rows = bp_suite.run_suite(scpi, args.dac, rates=rates, src_enabled=is_800m) if not is_800m else bp_suite.run_suite(scpi, args.dac, rates=rates)
+            all_ok &= print_table("Table 1: Bit-Perfect Wire Loopback (ADC1)", bp_rows)
+
+        if args.only in (None, "acoustic"):
+            ac_rows = acoustic_suite.run_suite(scpi, args.dac, args.mic, rates=rates, src_enabled=is_800m, plot_dir=plot_dir)
+            all_ok &= print_table("Table 2: Acoustic Loopback (Bench Mic)", ac_rows)
+            print(f"\nFFT plots saved to: `{plot_dir}`")
+
+        if all_ok and not args.no_fault_check and args.only is None:
+            print("\n### Negative / Fault-Injection Self-Test (all MUST be caught)\n")
             faults = bp_suite.run_fault_checks(scpi, args.dac)
+            faults += acoustic_suite.run_fault_checks(scpi, args.dac, args.mic)
             for name, ok, status in faults:
                 print(f"- {name}: **{status}**")
                 all_ok &= ok
@@ -69,7 +107,8 @@ def main():
             print("\nSkipping fault-injection self-test because functional cases failed.")
 
         scpi.send("DEBUG:SRC:PHASe AUTO")
-        scpi.send("SRC:STATe 1")
+        if is_800m:
+            scpi.send("SRC:STATe 1")
     finally:
         scpi.close()
 
