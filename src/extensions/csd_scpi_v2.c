@@ -30,11 +30,13 @@ static int v2_u32(scpi_t *c, uint32_t *out, uint32_t lo, uint32_t hi)
 
 static int v2_txt(scpi_t *c, char *buf, size_t n)
 {
+    const char *p = 0;
     size_t len = 0;
-    if (!SCPI_ParamCharacters(c, (const char **)&buf, &len, TRUE)) return 0;
+    if (!SCPI_ParamCharacters(c, &p, &len, TRUE)) return 0;
     if (len >= n) return 0;
+    memcpy(buf, p, len);
     buf[len] = '\0';
-    for (char *p = buf; *p; p++) *p = (char)toupper((unsigned char)*p);
+    for (char *q = buf; *q; q++) *q = (char)toupper((unsigned char)*q);
     return 1;
 }
 
@@ -133,9 +135,7 @@ static int v2_eq_set(scpi_t *c)
         return SCPI_RES_ERR;
     }
     csd_dsp_set_eq_en(on);
-    /* EQ off = unity kernel, NOT a disengaged pipeline (see csd_dsp.xc). The
-     * shipped kernel is already unity, so this is a no-op in the default
-     * build and makes "off" true for any kernel the host loaded. */
+    csd_dsp_set_preset(on ? 2u : 0u);
     if (!on) csd_dsp_bq_coef_restore();
     return SCPI_RES_OK;
 }
@@ -170,15 +170,22 @@ static int v2_mute_set(scpi_t *c)
         SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    csd_vol_mb_post_mute(on);
+    csd_diag_mute_set(on);
     return SCPI_RES_OK;
 }
 
-static int v2_mute_q(scpi_t *c)        { return v2_outf(c, "%u,%u", csd_vol_mb_read_mute(), 0u); }
+static int v2_mute_q(scpi_t *c)
+{
+    unsigned st[17];
+    csd_diag_dac_status_get(st);
+    return v2_outf(c, "%u,%u", st[0], 0u);
+}
 
 static int v2_mute_toggle(scpi_t *c)
 {
-    csd_vol_mb_post_mute(csd_vol_mb_read_mute() ? 0u : 1u);
+    unsigned st[17];
+    csd_diag_dac_status_get(st);
+    csd_diag_mute_set(st[0] ? 0u : 1u);
     return SCPI_RES_OK;
 }
 
@@ -214,17 +221,131 @@ static int v2_vol_set(scpi_t *c)
         SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    csd_vol_mb_post_volume(0u, a, dl);
-    csd_vol_mb_post_volume(1u, a, dl);
+    csd_diag_vol_set((int)a, (int)dl);
     return SCPI_RES_OK;
 }
 
 static int v2_vol_q(scpi_t *c)
 {
-    char b[48];
+    unsigned st[17];
+    csd_diag_dac_status_get(st);
+    char b[64];
     int n = snprintf(b, sizeof b, "%d,%d,%d,%d",
-                     csd_vol_mb_read_a(0u), csd_vol_mb_read_dl(0u),
-                     csd_vol_mb_read_a(1u), csd_vol_mb_read_dl(1u));
+                     (int)st[1], (int)st[2], (int)st[3], 0);
+    if (n <= 0) return SCPI_RES_ERR;
+    SCPI_ResultCharacters(c, b, (unsigned)n);
+    return SCPI_RES_OK;
+}
+
+static int v2_vol_status_q(scpi_t *c)
+{
+    unsigned st[17];
+    csd_diag_dac_status_get(st);
+    char b[128];
+    int n = snprintf(b, sizeof b, "%u,%d,%d,%d,%u,%u,%u",
+                     st[0], (int)st[1], (int)st[2], (int)st[3],
+                     st[4], st[5], st[6]);
+    if (n <= 0) return SCPI_RES_ERR;
+    SCPI_ResultCharacters(c, b, (unsigned)n);
+    return SCPI_RES_OK;
+}
+
+static int v2_vol_btn_set(scpi_t *c)
+{
+    char t[16];
+    const char *p = 0;
+    size_t len = 0;
+    if (!SCPI_ParamCharacters(c, &p, &len, TRUE) || len == 0 || len >= sizeof t) {
+        SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    memcpy(t, p, len);
+    t[len] = '\0';
+    for (char *q = t; *q; q++) *q = (char)toupper((unsigned char)*q);
+    if (!strcmp(t, "UP"))         { csd_diag_vol_btn_set(1u, 0); return SCPI_RES_OK; }
+    if (!strcmp(t, "DOWN"))       { csd_diag_vol_btn_set(2u, 0); return SCPI_RES_OK; }
+    if (!strcmp(t, "RESET"))      { csd_diag_vol_btn_set(3u, 0); return SCPI_RES_OK; }
+    int32_t db = 0;
+    if (sscanf(t, "%d", &db) == 1 && db >= -64 && db <= 0) {
+        csd_diag_vol_btn_set(0u, (int)(db * 256));
+        return SCPI_RES_OK;
+    }
+    SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+    return SCPI_RES_ERR;
+}
+
+static int v2_s16_pair(scpi_t *c, int32_t *l, int32_t *r)
+{
+    if (!SCPI_ParamInt32(c, l, TRUE) || !SCPI_ParamInt32(c, r, TRUE)) return 0;
+    if (*l < -32768 || *l > 32767 || *r < -32768 || *r > 32767) return 0;
+    return 1;
+}
+
+static int v2_thd_state_set(scpi_t *c)
+{
+    uint32_t on = 0u;
+    if (!v2_u32(c, &on, 0u, 1u)) { SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    csd_diag_thd_set(0u, (int)on, 0);
+    return SCPI_RES_OK;
+}
+static int v2_thd_state_q(scpi_t *c)
+{
+    unsigned st[17]; csd_diag_dac_status_get(st);
+    return v2_outf(c, "%u,%u", st[9], 0u);
+}
+static int v2_thd_c2_set(scpi_t *c)
+{
+    int32_t l = 0, r = 0;
+    if (!v2_s16_pair(c, &l, &r)) { SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    csd_diag_thd_set(1u, (int)l, (int)r);
+    return SCPI_RES_OK;
+}
+static int v2_thd_c2_q(scpi_t *c)
+{
+    unsigned st[17]; csd_diag_dac_status_get(st);
+    char b[32]; int n = snprintf(b, sizeof b, "%d,%d", (int)(int16_t)st[11], (int)(int16_t)st[12]);
+    if (n <= 0) return SCPI_RES_ERR;
+    SCPI_ResultCharacters(c, b, (unsigned)n);
+    return SCPI_RES_OK;
+}
+static int v2_thd_c3_set(scpi_t *c)
+{
+    int32_t l = 0, r = 0;
+    if (!v2_s16_pair(c, &l, &r)) { SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    csd_diag_thd_set(2u, (int)l, (int)r);
+    return SCPI_RES_OK;
+}
+static int v2_thd_c3_q(scpi_t *c)
+{
+    unsigned st[17]; csd_diag_dac_status_get(st);
+    char b[32]; int n = snprintf(b, sizeof b, "%d,%d", (int)(int16_t)st[13], (int)(int16_t)st[14]);
+    if (n <= 0) return SCPI_RES_ERR;
+    SCPI_ResultCharacters(c, b, (unsigned)n);
+    return SCPI_RES_OK;
+}
+static int v2_xtalk_state_set(scpi_t *c)
+{
+    uint32_t on = 0u;
+    if (!v2_u32(c, &on, 0u, 1u)) { SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    csd_diag_xtalk_set(0u, (int)on, 0);
+    return SCPI_RES_OK;
+}
+static int v2_xtalk_state_q(scpi_t *c)
+{
+    unsigned st[17]; csd_diag_dac_status_get(st);
+    return v2_outf(c, "%u,%u", st[10], 0u);
+}
+static int v2_xtalk_scale_set(scpi_t *c)
+{
+    int32_t l = 0, r = 0;
+    if (!v2_s16_pair(c, &l, &r)) { SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    csd_diag_xtalk_set(1u, (int)l, (int)r);
+    return SCPI_RES_OK;
+}
+static int v2_xtalk_scale_q(scpi_t *c)
+{
+    unsigned st[17]; csd_diag_dac_status_get(st);
+    char b[32]; int n = snprintf(b, sizeof b, "%d,%d", (int)(int16_t)st[15], (int)(int16_t)st[16]);
     if (n <= 0) return SCPI_RES_ERR;
     SCPI_ResultCharacters(c, b, (unsigned)n);
     return SCPI_RES_OK;
@@ -306,8 +427,20 @@ SCPI_FPTR_CMD csd_v2_filt_set(scpi_t *c)     { return v2_filt_set(c); }
 SCPI_FPTR_CMD csd_v2_filt_q(scpi_t *c)       { return v2_filt_q(c); }
 SCPI_FPTR_CMD csd_v2_aux_set(scpi_t *c)      { return v2_aux_set(c); }
 SCPI_FPTR_CMD csd_v2_aux_q(scpi_t *c)        { return v2_aux_q(c); }
-SCPI_FPTR_CMD csd_v2_vol_set(scpi_t *c)      { return v2_vol_set(c); }
-SCPI_FPTR_CMD csd_v2_vol_q(scpi_t *c)        { return v2_vol_q(c); }
+SCPI_FPTR_CMD csd_v2_vol_set(scpi_t *c)         { return v2_vol_set(c); }
+SCPI_FPTR_CMD csd_v2_vol_q(scpi_t *c)           { return v2_vol_q(c); }
+SCPI_FPTR_CMD csd_v2_vol_status_q(scpi_t *c)    { return v2_vol_status_q(c); }
+SCPI_FPTR_CMD csd_v2_vol_btn_set(scpi_t *c)     { return v2_vol_btn_set(c); }
+SCPI_FPTR_CMD csd_v2_thd_state_set(scpi_t *c)   { return v2_thd_state_set(c); }
+SCPI_FPTR_CMD csd_v2_thd_state_q(scpi_t *c)     { return v2_thd_state_q(c); }
+SCPI_FPTR_CMD csd_v2_thd_c2_set(scpi_t *c)      { return v2_thd_c2_set(c); }
+SCPI_FPTR_CMD csd_v2_thd_c2_q(scpi_t *c)        { return v2_thd_c2_q(c); }
+SCPI_FPTR_CMD csd_v2_thd_c3_set(scpi_t *c)      { return v2_thd_c3_set(c); }
+SCPI_FPTR_CMD csd_v2_thd_c3_q(scpi_t *c)        { return v2_thd_c3_q(c); }
+SCPI_FPTR_CMD csd_v2_xtalk_state_set(scpi_t *c) { return v2_xtalk_state_set(c); }
+SCPI_FPTR_CMD csd_v2_xtalk_state_q(scpi_t *c)   { return v2_xtalk_state_q(c); }
+SCPI_FPTR_CMD csd_v2_xtalk_scale_set(scpi_t *c) { return v2_xtalk_scale_set(c); }
+SCPI_FPTR_CMD csd_v2_xtalk_scale_q(scpi_t *c)   { return v2_xtalk_scale_q(c); }
 
 SCPI_FPTR_CMD csd_v2_amp_state_q(scpi_t *c)  { return v2_amp_state_q(c); }
 SCPI_FPTR_CMD csd_v2_amp_save_set(scpi_t *c) { return v2_amp_save_set(c); }

@@ -984,6 +984,25 @@ static SCPI_FPTR_CMD scpi_result_t coef_format_q(scpi_t *context)
     return SCPI_RES_OK;
 }
 
+/* Runtime ADC1 loopback switch (DIAG:I2S:LOOPback 0|1 / ?) */
+extern void xua_csd_set_adc1_lb(unsigned en);
+extern unsigned xua_csd_get_adc1_lb(void);
+static SCPI_FPTR_CMD scpi_result_t diag_i2s_lb_set(scpi_t *context)
+{
+    uint32_t on = 0u;
+    if (!SCPI_ParamUInt32(context, &on, TRUE) || on > 1u) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    xua_csd_set_adc1_lb(on);
+    return SCPI_RES_OK;
+}
+static SCPI_FPTR_CMD scpi_result_t diag_i2s_lb_q(scpi_t *context)
+{
+    SCPI_ResultUInt32(context, xua_csd_get_adc1_lb());
+    return SCPI_RES_OK;
+}
+
 /* EQ:KERnel:MAX? [<rate_hz>]
  * Returns the maximum allowed kernel size (taps and upload payload words) for
  * asymmetric FIR (id=1), cosine-symmetric FIR (id=2), and sine-symmetric FIR
@@ -3513,6 +3532,18 @@ SCPI_FPTR_CMD csd_v2_aux_set(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_aux_q(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_vol_set(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_vol_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_vol_status_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_vol_btn_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_thd_state_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_thd_state_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_thd_c2_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_thd_c2_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_thd_c3_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_thd_c3_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_xtalk_state_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_xtalk_state_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_xtalk_scale_set(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_xtalk_scale_q(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_amp_state_q(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_amp_save_set(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_amp_save_q(scpi_t *c);
@@ -3679,17 +3710,33 @@ static const scpi_command_t csd_commands[] = {
 
     /* ================= SCPI v2 product tree ================= */
     { .pattern = "SYStem:FIRMware?",        .callback = q_idn },
+    { .pattern = "SYStem:PERSist?",         .callback = vol_trim_status_q },
     { .pattern = "SYStem:PERSist:SAVe",     .callback = persist_save },
+    { .pattern = "SYStem:PERSist:LOAD",     .callback = vol_trim_load },
+    { .pattern = "SYStem:PERSist:RESet",    .callback = vol_trim_reset },
 
     { .pattern = "DAC:MUTe",                .callback = csd_v2_mute_set },
     { .pattern = "DAC:MUTe?",               .callback = csd_v2_mute_q },
     { .pattern = "DAC:MUTe:TOGgle",         .callback = csd_v2_mute_toggle },
     { .pattern = "DAC:FILTer",              .callback = csd_v2_filt_set },
     { .pattern = "DAC:FILTer?",             .callback = csd_v2_filt_q },
+    { .pattern = "DAC:CLocK?",              .callback = src_div_q },
+    { .pattern = "DAC:THD:STATe",           .callback = csd_v2_thd_state_set },
+    { .pattern = "DAC:THD:STATe?",          .callback = csd_v2_thd_state_q },
+    { .pattern = "DAC:THD:C2",              .callback = csd_v2_thd_c2_set },
+    { .pattern = "DAC:THD:C2?",             .callback = csd_v2_thd_c2_q },
+    { .pattern = "DAC:THD:C3",              .callback = csd_v2_thd_c3_set },
+    { .pattern = "DAC:THD:C3?",             .callback = csd_v2_thd_c3_q },
+    { .pattern = "DAC:XTALk:STATe",         .callback = csd_v2_xtalk_state_set },
+    { .pattern = "DAC:XTALk:STATe?",        .callback = csd_v2_xtalk_state_q },
+    { .pattern = "DAC:XTALk:SCALe",         .callback = csd_v2_xtalk_scale_set },
+    { .pattern = "DAC:XTALk:SCALe?",        .callback = csd_v2_xtalk_scale_q },
     { .pattern = "DAC:AUX:BYPas",           .callback = csd_v2_aux_set },
     { .pattern = "DAC:AUX:BYPas?",          .callback = csd_v2_aux_q },
     { .pattern = "DAC:VOLume:LEVel",        .callback = csd_v2_vol_set },
     { .pattern = "DAC:VOLume:LEVel?",       .callback = csd_v2_vol_q },
+    { .pattern = "DAC:VOLume:STATus?",      .callback = csd_v2_vol_status_q },
+    { .pattern = "DAC:VOLume:BUTTon",       .callback = csd_v2_vol_btn_set },
     { .pattern = "DAC:VOLume:OFFSet:LEFT",  .callback = vol_trim_left },
     { .pattern = "DAC:VOLume:OFFSet:RIGHT", .callback = vol_trim_right },
     { .pattern = "DAC:VOLume:OFFSet?",      .callback = vol_trim_q },
@@ -3709,6 +3756,8 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "SRC:KERnel:FORMat?",      .callback = coef_format_q },
     { .pattern = "SRC:KERnel:DEFault",      .callback = csd_v2_src_kern_def },
 
+    { .pattern = "DIAG:I2S:LOOPback",       .callback = diag_i2s_lb_set },
+    { .pattern = "DIAG:I2S:LOOPback?",      .callback = diag_i2s_lb_q },
     { .pattern = "EQ:STATe",                .callback = csd_v2_eq_set },
     { .pattern = "EQ:STATe?",               .callback = csd_v2_eq_q },
     { .pattern = "EQ:LENgth",               .callback = csd_v2_eq_len_set },
