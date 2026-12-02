@@ -38,7 +38,7 @@ def test_case(scpi, dac_dev, mic_dev, fs, src_on, eq_on, taps, plot_path=None):
         )
         p.wait()
         pk_f, pk_db, margin, hi_max = analyze_wav_fft(wav_path, target_hz=1000.0)
-        ok = err.startswith("0,") and (995.0 <= pk_f <= 1005.0) and (margin > 30.0) and (hi_max < -65.0)
+        ok = err.startswith("0,") and (995.0 <= pk_f <= 1005.0) and (margin > 30.0) and (hi_max < -90.0)
         if plot_path:
             mode = ("EQ+SRC" if (eq_on and src_on) else "SRC" if src_on else "EQ" if eq_on else "ST")
             title = f"Acoustic FFT | fs={fs} Hz | {mode} (taps={taps}) | pk={pk_f:.1f}Hz margin={margin:.1f}dB hi={hi_max:.1f}dB"

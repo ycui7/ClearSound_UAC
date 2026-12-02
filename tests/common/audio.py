@@ -57,7 +57,7 @@ def analyze_wav_fft(wav_path, target_hz=1000.0):
     pk_f, pk_db = float(freqs[pk_idx]), float(mag[pk_idx])
     mask = (freqs >= 100.0) & ((freqs < target_hz - 100.0) | (freqs > target_hz + 100.0)) & (freqs <= 20000.0)
     margin = pk_db - float(np.max(mag[mask]))
-    hi_mask = (freqs >= 5000.0) & (freqs <= 17000.0)
+    hi_mask = (freqs >= 5000.0) & (freqs <= 15000.0)
     hi_max = float(np.max(mag[hi_mask]))
     return pk_f, pk_db, margin, hi_max
 
@@ -100,9 +100,9 @@ def save_fft_plot(wav_path, out_png, title, passed, target_hz=1000.0):
         dr.line([(x, mt), (x, mt + ph)], fill=(230, 230, 230), width=1)
         dr.text((x - 10, mt + ph + 8), f"{khz}k", fill=(80, 80, 80))
 
-    # 5-17 kHz -65 dB limit line
-    dr.line([(fx(5000.0), fy(-65.0)), (fx(17000.0), fy(-65.0))], fill=(220, 60, 60), width=2)
-    dr.text((fx(5200.0), fy(-65.0) - 14), "-65 dB limit (5-17 kHz)", fill=(200, 40, 40))
+    # 5-15 kHz -90 dB limit line
+    dr.line([(fx(5000.0), fy(-90.0)), (fx(15000.0), fy(-90.0))], fill=(220, 60, 60), width=2)
+    dr.text((fx(5200.0), fy(-90.0) - 14), "-90 dB limit (5-15 kHz)", fill=(200, 40, 40))
 
     # Spectrum polyline (downsample to 1 point per pixel using max-hold so spurs never vanish)
     pts = []
