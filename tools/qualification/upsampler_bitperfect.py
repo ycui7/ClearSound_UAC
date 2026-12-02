@@ -236,14 +236,18 @@ def run_fs_quad(scpi, alsa_dev, fs, ratio, max_taps):
 
 
 def run_fault_injection(scpi, alsa_dev):
-    print("--- Fault-Injection Self-Test (all 3 MUST be caught as FAIL) ---")
+    print("\n--- Negative / Fault-Injection Self-Test (all 4 MUST be caught) ---")
     c1 = not test_native_bitperfect(scpi, alsa_dev, 384000, "Fault:+1LSB", src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x40000001)
-    print(f"  Fault 1 (+1 LSB EQ coeff): {'CAUGHT' if c1 else 'MISSED'}")
+    print(f"  Fault 1 (+1 LSB EQ coeff):  {'CAUGHT' if c1 else 'MISSED'}")
     c2 = not test_native_bitperfect(scpi, alsa_dev, 384000, "Fault:LRSwap", src_on=False, eq_on=True, taps=192, delay=95, swap_lr=True)
-    print(f"  Fault 2 (L/R swap):        {'CAUGHT' if c2 else 'MISSED'}")
+    print(f"  Fault 2 (L/R swap):         {'CAUGHT' if c2 else 'MISSED'}")
     c3 = not test_upsampled_phases(scpi, alsa_dev, 192000, ratio=2, label="Fault:StuckPh", eq_on=False, taps=192, stuck_phase=True)
-    print(f"  Fault 3 (stuck SRC phase): {'CAUGHT' if c3 else 'MISSED'}")
-    return c1 and c2 and c3
+    print(f"  Fault 3 (stuck SRC phase):  {'CAUGHT' if c3 else 'MISSED'}")
+    # Fault 4: over-limit tap upload at 384 kHz (max is 192 -> 256 must return -224)
+    err4 = upload_delay_fir(scpi, 256, 127)
+    c4 = err4.startswith("-224")
+    print(f"  Fault 4 (over-limit taps):  {'CAUGHT' if c4 else 'MISSED'} ({err4})")
+    return c1 and c2 and c3 and c4
 
 
 def main():
@@ -251,29 +255,36 @@ def main():
     ap.add_argument("--alsa", default="hw:4,0", help="ALSA device for DAC/ADC1 loopback")
     ap.add_argument("--midi", default="/dev/snd/midiC4D0", help="Raw MIDI device for SCPI")
     ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates to run (default: all 8)")
-    ap.add_argument("--inject-fault", action="store_true", help="Run negative fault-injection self-tests")
+    ap.add_argument("--inject-fault", action="store_true", help="Run ONLY the negative fault-injection self-tests")
+    ap.add_argument("--no-fault-check", action="store_true", help="Skip trailing fault-injection self-test")
     args = ap.parse_args()
 
     scpi = ScpiMidi(args.midi)
+    all_ok = False
     try:
         scpi.send("POWER:TIMEout -1")
         if args.inject_fault:
-            ok = run_fault_injection(scpi, args.alsa)
-            scpi.send("DEBUG:SRC:PHASe AUTO")
-            sys.exit(0 if ok else 1)
-
-        selected = [row for row in RATE_TABLE if (not args.fs or row[0] in args.fs)]
-        results = []
-        for fs, ratio, max_taps in selected:
-            results.extend(run_fs_quad(scpi, args.alsa, fs, ratio, max_taps))
+            all_ok = run_fault_injection(scpi, args.alsa)
+        else:
+            selected = [row for row in RATE_TABLE if (not args.fs or row[0] in args.fs)]
+            results = []
+            for fs, ratio, max_taps in selected:
+                results.extend(run_fs_quad(scpi, args.alsa, fs, ratio, max_taps))
+            passed = sum(1 for r in results if r)
+            print(f"\nFUNCTIONAL SUMMARY: {passed}/{len(results)} cases PASSED")
+            if all(results):
+                all_ok = True if args.no_fault_check else run_fault_injection(scpi, args.alsa)
+                if not args.no_fault_check:
+                    print(f"FINAL VERDICT: {'ALL PASS (including 4/4 fault checks)' if all_ok else 'FAULT CHECK FAILED'}")
+            else:
+                print("Skipping fault-injection self-test because functional cases failed.")
+                all_ok = False
         scpi.send("DEBUG:SRC:PHASe AUTO")
         scpi.send("SRC:STATe 1")
     finally:
         scpi.close()
 
-    passed = sum(1 for r in results if r)
-    print(f"\nSUMMARY: {passed}/{len(results)} cases PASSED")
-    sys.exit(0 if all(results) else 1)
+    sys.exit(0 if all_ok else 1)
 
 
 if __name__ == "__main__":
