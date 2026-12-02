@@ -115,7 +115,11 @@
 
 /* Maximum frequency device runs at */
 #ifndef MAX_FREQ
+#if defined(CSD_CLOCK_600MHZ) && (CSD_CLOCK_600MHZ)
+#define MAX_FREQ           (192000)
+#else
 #define MAX_FREQ           (384000)
+#endif
 #endif
 
 //:

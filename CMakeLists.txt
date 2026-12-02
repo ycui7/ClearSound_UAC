@@ -22,6 +22,10 @@ set(SW_USB_AUDIO_FLAGS ${EXTRA_BUILD_FLAGS} -fcomment-asm
                                             -DDSD_CHANS_DAC=2
                                             -DNATIVE_DSD=1
                                             -DSCPI_USER_CONFIG=1)
+file(READ "${CMAKE_CURRENT_LIST_DIR}/src/${APP_HW_TARGET}" _XN_CONTENT)
+if(_XN_CONTENT MATCHES "SystemFrequency=\"600MHz\"")
+    list(APPEND SW_USB_AUDIO_FLAGS -DCSD_CLOCK_600MHZ=1)
+endif()
                                             # -lotp3 DROPPED 2026-11-01: it was
                                             # linked only for csd_identity.xc's
                                             # OTP board-info reads. That module
