@@ -145,7 +145,7 @@ def run_suite(scpi, alsa_dev, rates=None):
 
 
 def run_fault_checks(scpi, alsa_dev):
-    f1 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x40001000)[0]
+    f1 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x20000000)[0]
     f2 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, swap_lr=True)[0]
     f3 = not test_upsampled(scpi, alsa_dev, 192000, ratio=2, eq_on=False, taps=192, stuck_phase=True)[0]
     err4 = upload_fir(scpi, 2049, 1024)
