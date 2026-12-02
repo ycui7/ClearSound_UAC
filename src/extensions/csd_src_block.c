@@ -781,7 +781,7 @@ void csd_src_note_wire_rate(unsigned out_hz)
     }
     /* Mode follows the RATIO, not the wire alone: 384k in / 384k wire is ratio 1
      * and must stay native (identity, byte-exact, zero cost). */
-    csd_src_set_mode(ratio_for(s_in_hz) > 1u ? CSD_SRC_MODE_SRC : CSD_SRC_MODE_NATIVE);
+    csd_src_set_mode((s_want && ratio_for(s_in_hz) > 1u) ? CSD_SRC_MODE_SRC : CSD_SRC_MODE_NATIVE);
 }
 
 void csd_src_set_enabled(unsigned enable)   /* not 'on': reserved in XC */

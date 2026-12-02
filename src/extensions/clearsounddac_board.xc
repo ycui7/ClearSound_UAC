@@ -233,6 +233,11 @@ static unsigned csd_osf_bits(void)
  * can desync the filter from the reported state. Toggle = XOR 0xC0 flips
  * 3'b000 (linear phase) <-> 3'b110 (hybrid); the only two legal presets. */
 static unsigned s_filter_bits = ES9219Q_FILTER_SHAPE;
+static unsigned s_thd_en      = (ES9219Q_BYPASS_THD == 0) ? 1u : 0u;
+static unsigned s_xtalk_en    = (ES9219Q_BYPASS_CT == 0) ? 1u : 0u;
+static int      s_thd_c2[2]   = {0, 0};
+static int      s_thd_c3[2]   = {0, 0};
+static int      s_xtalk_sc[2] = {0, 0};
 static unsigned led_state  = LED_ST_SOLID_RED;
 static unsigned led_on     = 1;      /* blink phase (error states) */
 static unsigned led_flt_on = 1;      /* blink phase: D2-B linear-phase flash */
@@ -992,6 +997,102 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                      * the owner's s_filter_bits IS the state last published. */
                     c[i] <: ((s_filter_bits >> 5u) & 7u);
                 }
+                else if (cmd == AUDIOHW_CMD_DAC_STATUS_GET)
+                {
+                    c[i] <: (unsigned)(host_muted ? 1u : 0u);
+                    c[i] <: (unsigned)volHostDl8[0];
+                    c[i] <: (unsigned)volHostDl8[1];
+                    c[i] <: (unsigned)volBtnDb8;
+                    c[i] <: (unsigned)(volRegValidA ? volRegLastA : 0u);
+                    c[i] <: (unsigned)(volRegValidD[0] ? volRegLastD[0] : 0u);
+                    c[i] <: (unsigned)(volRegValidD[1] ? volRegLastD[1] : 0u);
+                    c[i] <: ((s_filter_bits >> 5u) & 7u);
+                    c[i] <: (unsigned)(s_osf_applied ? 1u : 0u);
+                    c[i] <: s_thd_en;
+                    c[i] <: s_xtalk_en;
+                    c[i] <: (unsigned)s_thd_c2[0];
+                    c[i] <: (unsigned)s_thd_c2[1];
+                    c[i] <: (unsigned)s_thd_c3[0];
+                    c[i] <: (unsigned)s_thd_c3[1];
+                    c[i] <: (unsigned)s_xtalk_sc[0];
+                    c[i] <: (unsigned)s_xtalk_sc[1];
+                }
+                else if (cmd == AUDIOHW_CMD_VOL_BTN_SET)
+                {
+                    unsigned mode = 0u;
+                    int val = 0;
+                    c[i] :> mode;
+                    c[i] :> val;
+                    if (mode == 0u)      volBtnDb8 = val;
+                    else if (mode == 1u) volBtnDb8 += VOL_BTN_STEP_DB8;
+                    else if (mode == 2u) volBtnDb8 -= VOL_BTN_STEP_DB8;
+                    else                 volBtnDb8 = 0;
+                    vol_clamp_button();
+                    vol_apply_all(i2c);
+                }
+                else if (cmd == AUDIOHW_CMD_MUTE_SET_DIAG)
+                {
+                    unsigned m = 0u;
+                    c[i] :> m;
+                    host_muted = m ? 1 : 0;
+                    csd_reg7_write(host_muted ? ES9219Q_MUTE : ES9219Q_UNMUTE, i2c);
+                    led_render();
+                }
+                else if (cmd == AUDIOHW_CMD_VOL_SET_DIAG)
+                {
+                    int a_db = 0, dl_db = 0;
+                    c[i] :> a_db;
+                    c[i] :> dl_db;
+                    int total8 = (a_db + dl_db) * 256;
+                    volHostDl8[0] = total8;
+                    volHostDl8[1] = total8;
+                    vol_clamp_button();
+                    vol_apply_all(i2c);
+                }
+                else if (cmd == AUDIOHW_CMD_THD_SET)
+                {
+                    unsigned what = 0u;
+                    int v0 = 0, v1 = 0;
+                    c[i] :> what;
+                    c[i] :> v0;
+                    c[i] :> v1;
+                    if (what == 0u) {
+                        s_thd_en = v0 ? 1u : 0u;
+                        uint8_t regd = (uint8_t)((s_thd_en ? 0u : (1u << 6)) | ES9219Q_MONO_MODE);
+                        ES9219Q_REGWRITE(ES9219Q_THD_BYPASS_N_MONO_MODE, regd, i2c);
+                    } else if (what == 1u) {
+                        s_thd_c2[0] = v0; s_thd_c2[1] = v1;
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C2_LO,     (uint8_t)(v0 & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C2_HI,     (uint8_t)((v0 >> 8) & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C2_CH2_LO, (uint8_t)(v1 & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C2_CH2_HI, (uint8_t)((v1 >> 8) & 0xFF), i2c);
+                    } else if (what == 2u) {
+                        s_thd_c3[0] = v0; s_thd_c3[1] = v1;
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C3_LO,     (uint8_t)(v0 & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C3_HI,     (uint8_t)((v0 >> 8) & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C3_CH2_LO, (uint8_t)(v1 & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_THD_COMP_C3_CH2_HI, (uint8_t)((v1 >> 8) & 0xFF), i2c);
+                    }
+                }
+                else if (cmd == AUDIOHW_CMD_XTALK_SET)
+                {
+                    unsigned what = 0u;
+                    int v0 = 0, v1 = 0;
+                    c[i] :> what;
+                    c[i] :> v0;
+                    c[i] :> v1;
+                    if (what == 0u) {
+                        s_xtalk_en = v0 ? 1u : 0u;
+                        uint8_t reg80 = (uint8_t)((s_xtalk_en ? 0u : (1u << 7)) | ES9219Q_ENABLE_PLL_LOCK);
+                        ES9219Q_REGWRITE(ES9219Q_CROSSTALK_COMP_CONFIG, reg80, i2c);
+                    } else if (what == 1u) {
+                        s_xtalk_sc[0] = v0; s_xtalk_sc[1] = v1;
+                        ES9219Q_REGWRITE(ES9219Q_CROSSTALK_COMP_SCALE_CH1_LO, (uint8_t)(v0 & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_CROSSTALK_COMP_SCALE_CH1_HI, (uint8_t)((v0 >> 8) & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_CROSSTALK_COMP_SCALE_CH2_LO, (uint8_t)(v1 & 0xFF), i2c);
+                        ES9219Q_REGWRITE(ES9219Q_CROSSTALK_COMP_SCALE_CH2_HI, (uint8_t)((v1 >> 8) & 0xFF), i2c);
+                    }
+                }
                 else if (cmd == AUDIOHW_CMD_HWCFG_RATE)
                 {
                     /* tile[1] reports the frame clock it has just configured
@@ -1392,8 +1493,12 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     if (NULL == RegAddrLo || NULL == RegAddrHi )  
                         break;
 
-                    ES9219Q_REGWRITE(RegAddrLo, (uint8_t)((value> 0) & 0xFF), i2c);
-                    ES9219Q_REGWRITE(RegAddrHi, (uint8_t)((value> 1) & 0xFF), i2c);
+                    if (item == THD_C2)      s_thd_c2[channel == CH_LEFT ? 0 : 1] = value;
+                    else if (item == THD_C3) s_thd_c3[channel == CH_LEFT ? 0 : 1] = value;
+                    else if (item == XTLK)   s_xtalk_sc[channel == CH_LEFT ? 0 : 1] = value;
+
+                    ES9219Q_REGWRITE(RegAddrLo, (uint8_t)((value >> 0) & 0xFF), i2c);
+                    ES9219Q_REGWRITE(RegAddrHi, (uint8_t)((value >> 8) & 0xFF), i2c);
                     
                 }
                 else if (cmd == AUDIOHW_CMD_VOLUME_UPDATE)
@@ -2135,7 +2240,7 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
      * Any host rate with a family gets the family wire rate; ratio 1 (384k /
      * 352.8k) stays native by construction. */
     {
-        const unsigned fam0 = (dsdMode == 0u) ? csd_src_expected_out_hz(host_hz) : 0u;
+        const unsigned fam0 = (dsdMode == 0u && csd_src_get_want()) ? csd_src_expected_out_hz(host_hz) : 0u;
         csd_src_set_mode(fam0 != 0u);
         /* CODEC GRANT belongs to setup, with the mode -- but it is LEGAL ONLY
          * AT RATIO 8 (48k -> 384k). ES9219Q reg 7 BYPASS_OSF means "the input
