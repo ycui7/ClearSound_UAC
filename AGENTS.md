@@ -93,19 +93,25 @@ cannot pass case 6.
 
 Before any new release (before tagging or `xflash`):
 
-1. **Build and test BOTH clock rates** (`SystemFrequency="600MHz"` and `SystemFrequency="800MHz"` in `src/ClearSoundDac.xn`):
+1. **Full test suite scope** (must cover all 5 areas):
+   1. **All SCPI commands** must pass.
+   2. **Acoustic `fs` matrix** must pass.
+   3. **Bit-perfect `fs` matrix** must pass.
+   4. **Fault-injection self-checks** verifying the test scripts catch errors in both #2 (acoustic) and #3 (bit-perfect).
+   5. **SCPI parameter-range & error-code verification** testing valid parameter bounds and confirming the exact expected SCPI error codes are returned on out-of-range / invalid inputs.
+2. **Build and test BOTH clock rates** (`SystemFrequency="600MHz"` and `SystemFrequency="800MHz"` in `src/ClearSoundDac.xn`):
    - **600 MHz**:
      - Verify CMake reports `CSD_CLOCK_600MHZ=1, MAX_FREQ=192000, SRC disabled`.
      - Verify USB advertises `44100, 48000, 88200, 96000, 176400, 192000` only (`352800`/`384000` absent).
      - Verify `SRC:STATe 1` is rejected (`-221`).
-     - Run full applicable bit-perfect wire loopback + acoustic loopback suites (`44.1k–192k`, `SRC=OFF`, Straight-Through + max-tap EQ).
+     - Run full applicable suite (`44.1k–192k`, `SRC=OFF`, Straight-Through + max-tap EQ) across all 5 areas above.
    - **800 MHz**:
      - Verify CMake reports `MAX_FREQ=384000, SRC enabled`.
      - Verify USB advertises `44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000`.
      - Verify `SRC:STATe 1` succeeds (`0,"No error"`).
-     - Run full `tests/run_all.py` (all 32 bit-perfect wire loopback + all 32 acoustic loopback + all 4 fault-injection checks).
-2. **Zero errors allowed** — not a single error from either the **firmware** or the **test scripts**.
-3. **Restart from the beginning on any error**: if *any* error is found in either firmware or test scripts during either clock run, fix it, commit the fix, and **restart the entire dual-clock build + full test suite process from step 1**.
+     - Run full `tests/run_all.py` (all 32 bit-perfect wire loopback + all 32 acoustic loopback + all 4 fault-injection checks + full SCPI command/range/error-code suite).
+3. **Zero errors allowed** — not a single error from either the **firmware** or the **test scripts**.
+4. **Restart from the beginning on any error**: if *any* error is found in either firmware or test scripts during either clock run, fix it, commit the fix, and **restart the entire dual-clock build + full test suite process from step 1**.
 
 ## TODO
 
