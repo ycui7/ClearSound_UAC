@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from acoustic import suite as acoustic_suite
 from bitperfect import suite as bp_suite
+from common.pdf_report import build_pdf_report
 from common.scpi import ScpiMidi
 from scpi import suite as scpi_suite
 
@@ -75,7 +76,13 @@ def main():
 
     scpi = ScpiMidi(args.midi)
     all_ok = True
+    fw_idn = ""
+    scpi_res = None
+    bp_rows = None
+    ac_rows = None
+    faults = None
     try:
+        fw_idn = scpi.query("*IDN?")
         scpi.send("POWER:TIMEout -1")
 
         if args.only in (None, "scpi"):
@@ -111,6 +118,21 @@ def main():
             scpi.send("SRC:STATe 1")
     finally:
         scpi.close()
+
+    pdf_path = os.path.join(plot_dir, f"ClearSound_Test_Report_{clk_label}.pdf")
+    build_pdf_report(
+        pdf_path,
+        fw_idn=fw_idn,
+        clk_label=clk_label,
+        timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        all_ok=all_ok,
+        scpi_res=scpi_res,
+        bp_rows=bp_rows,
+        ac_rows=ac_rows,
+        faults=faults,
+        plot_dir=plot_dir,
+    )
+    print(f"\nPDF report saved to: `{pdf_path}`")
 
     sys.exit(0 if all_ok else 1)
 
