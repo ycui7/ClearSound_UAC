@@ -75,7 +75,7 @@ static int v2_src_set(scpi_t *c)
     }
 #if defined(CSD_CLOCK_600MHZ) && (CSD_CLOCK_600MHZ)
     if (on) {
-        SCPI_ErrorPush(c, SCPI_ERROR_SETTINGS_CONFLICT);
+        SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE + 3); /* -221 */
         return SCPI_RES_ERR;
     }
 #endif
