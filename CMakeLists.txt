@@ -23,8 +23,11 @@ set(SW_USB_AUDIO_FLAGS ${EXTRA_BUILD_FLAGS} -fcomment-asm
                                             -DNATIVE_DSD=1
                                             -DSCPI_USER_CONFIG=1)
 file(READ "${CMAKE_CURRENT_LIST_DIR}/src/${APP_HW_TARGET}" _XN_CONTENT)
-if(_XN_CONTENT MATCHES "SystemFrequency=\"600MHz\"")
+if(_XN_CONTENT MATCHES "<Node[^>]*SystemFrequency=\"600MHz\"")
+    message(STATUS "ClearSoundDac clock: 600MHz (CSD_CLOCK_600MHZ=1, MAX_FREQ=192000, SRC disabled)")
     list(APPEND SW_USB_AUDIO_FLAGS -DCSD_CLOCK_600MHZ=1)
+else()
+    message(STATUS "ClearSoundDac clock: 800MHz (MAX_FREQ=384000, SRC enabled)")
 endif()
                                             # -lotp3 DROPPED 2026-11-01: it was
                                             # linked only for csd_identity.xc's
