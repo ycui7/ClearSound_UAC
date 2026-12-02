@@ -34,7 +34,7 @@
  * lib_xua's usb_midi() so main.xc can call either by name. Ports/clock are
  * null-resourced on this board: it has no physical MIDI hardware, the only
  * MIDI entity is the USB endpoint. */
-void csd_diag_midi(
+void csd_ctrl_task(
     buffered in port:1 ?p_midi_in,
     port ?p_midi_out,
     clock ?clk_midi,
@@ -125,6 +125,14 @@ void csd_diag_vol_reapply(void);
 unsigned csd_diag_trim_status(unsigned idx);   /* idx 0..10, see csd_trim_store.h */
 int csd_diag_trim_save(unsigned packed);       /* journal this pair now */
 int csd_diag_trim_reset_store(void);           /* write defaults at current version */
+
+/* SCPI v2 tile[1]->tile[0] DAC status, volume, mute, THD & crosstalk proxy */
+void csd_diag_dac_status_get(unsigned *out17);
+void csd_diag_vol_btn_set(unsigned mode, int val);
+void csd_diag_mute_set(unsigned muted);
+void csd_diag_vol_set(int a_db, int dl_db);
+void csd_diag_thd_set(unsigned what, int v0, int v1);
+void csd_diag_xtalk_set(unsigned what, int v0, int v1);
 
 /* Unit identity, forwarded to the tile[0] owner for the same reason register
  * reads are: the identity statics are per-tile memory (.dp.bss is DP/CP

@@ -904,7 +904,13 @@ void UserBufferManagement(unsigned sampsFromUsbToAudio[],
      * undivided in csd_dsp_set_rate; the idle-power bypass adopts
      * with a 167 us worst case, orders under the power-state dwell). */
     { static unsigned csd_ap_div = 0u;
-      if ((++csd_ap_div & 31u) == 0u) { csd_dsp_apply_pending_preset(); } }
+      if ((++csd_ap_div & 31u) == 0u) {
+          csd_dsp_apply_pending_preset();
+#ifdef CSD_IDLE_POWER
+          csd_pw_note_host_pair((int)sampsFromUsbToAudio[0],
+                                (int)sampsFromUsbToAudio[1]);
+#endif
+      } }
 #if defined(CSD_EQ_DIAG_WITNESS) && defined(CSD_UBM_TIMING)
     ubt :> u1; csd_ubm_note(0, u0, u1);
 #endif
@@ -927,8 +933,10 @@ void UserBufferManagement(unsigned sampsFromUsbToAudio[],
 #if defined(CSD_EQ_DIAG_WITNESS) && defined(CSD_UBM_TIMING)
     ubt :> u2;
 #endif
+#if 0 /* moved into /32 divider above (2026-12-01 hot-path trim) */
     csd_pw_note_host_pair((int)sampsFromUsbToAudio[0],
                           (int)sampsFromUsbToAudio[1]);  /* REVERT(dp199) */
+#endif
 #if defined(CSD_EQ_DIAG_WITNESS) && defined(CSD_UBM_TIMING)
     ubt :> u3; csd_ubm_note(1, u2, u3);
 #endif

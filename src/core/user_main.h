@@ -121,22 +121,14 @@ extern unsafe chanend uc_audiohw_diag;
  * (a chanend belongs to one thread -- with process_xscope gone there is no
  * double-owner). Verify with xobjdump --resources, do not assume. */
 #ifdef CSD_IDLE_POWER
-/* Tile[1] policy task: the idle-power state machine, the stream-witness read,
- * the codec boot re-init (it blocks -- this task has no deadline) and the
- * actuator commands. +1 thread on tile[1], zero on the contended tile[0].
- *
- * A MACRO on purpose: a preprocessor directive cannot appear inside a macro
- * body, so the condition lives here with #ifdef OUTSIDE the definitions and is
- * spliced into USER_MAIN_CORES by name. (A #define whose body ends in '\' also
- * splices the following line into itself, which silently turned this into an
- * empty macro the first time -- no trailing backslash here; the continuation
- * belongs at the USE site below.)
- *
- * The endpoint is converted in the tile[1] par scope, inside unsafe{}, exactly
- * like the proven `uc_audiohw1 = (chanend) c_audiohw[0];`. No global, no bind
- * statement, so there is no way to reach the task with an unbound chanend. */
-#define CSD_PW_TILE1_ENTRY                  unsafe { csd_PowerAssistantTask((chanend) c_audiohw[2]); }
+/* Merged into csd_ctrl_task (2026-12-01) so tile[1] drops from 6 -> 5 threads
+ * (XS3 5-stage pipeline sweet spot: +20% MIPS/core at both 600 MHz and 800 MHz).
+ * The power chanend c_audiohw[2] is bound into uc_audiohw_pw below. */
+extern unsafe chanend uc_audiohw_pw;
+#define CSD_PW_TILE1_BIND                   uc_audiohw_pw = (chanend) c_audiohw[2];
+#define CSD_PW_TILE1_ENTRY
 #else
+#define CSD_PW_TILE1_BIND
 #define CSD_PW_TILE1_ENTRY
 #endif
 
@@ -170,6 +162,7 @@ extern unsafe chanend uc_audiohw_diag;
                                                 unsafe{\
                                                     uc_audiohw1 = (chanend) c_audiohw[0];\
                                                     uc_audiohw_diag = (chanend) c_audiohw[1];\
+                                                    CSD_PW_TILE1_BIND\
                                                 }\
                                                 CSD_PW_TILE1_ENTRY\
                                                 CSD_EQ_TILE1_ENTRY\

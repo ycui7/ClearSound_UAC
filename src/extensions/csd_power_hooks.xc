@@ -58,6 +58,7 @@
  * 2026-11-05 as ET_ECALL at main.xc:546 in this very task, with USB never
  * enumerating. One task owns it, so there is no second writer to race and
  * nothing for the branch checker to disagree about. */
+unsafe chanend uc_audiohw_pw;
 static unsafe chanend pw_chan;
 
 /* One actuator command out to the codec server.
@@ -170,6 +171,18 @@ void csd_pw_execute(unsigned act)
  * while we were busy?") is answered by the same code that counts samples.
  * The counters are tile[1] C statics written by the mixer as host words are
  * pulled, so both the counter and the cursor are same-tile and true. */
+
+void csd_power_task_init(void)
+{
+    pw_chan = uc_audiohw_pw;
+    csd_power_set_dsp_enabled(PCM_DSP_EN);
+    csd_power_init();
+}
+
+void csd_power_task_tick(void)
+{
+    csd_power_poll(CSD_PW_TICK_MS);
+}
 
 void csd_PowerAssistantTask(unsafe chanend c_pw)
 {

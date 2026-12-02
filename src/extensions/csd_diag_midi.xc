@@ -242,8 +242,13 @@ static void tx_kick(chanend c, int *waiting)
     *waiting = 1;
 }
 
-/* ---- task ------------------------------------------------------------- */
-void csd_diag_midi(
+#ifdef CSD_IDLE_POWER
+extern void csd_power_task_init(void);
+extern void csd_power_task_tick(void);
+#endif
+
+/* ---- Tile[1] control & service task (SCPI-over-MIDI + idle-power) ----- */
+void csd_ctrl_task(
 #if (MIDI_RX_PORT_WIDTH == 4)
     buffered in port:4 ?p_midi_in,
 #else
@@ -291,14 +296,31 @@ void csd_diag_midi(
         csd_mb_put_trim(trim_packed);
     }
 
+#ifdef CSD_IDLE_POWER
+    timer pw_t;
+    unsigned pw_now;
+    csd_power_task_init();
+    pw_t :> pw_now;
+    pw_now += 500u * XS1_TIMER_KHZ;
+#endif
+
     while (1) {
         int is_ack = 0;
         unsigned int datum = 0;
+        int got_midi = 0;
 
         select {
             case midi_get_ack_or_data(c_midi, is_ack, datum):
+                got_midi = 1;
                 break;
+#ifdef CSD_IDLE_POWER
+            case pw_t when timerafter(pw_now) :> void:
+                pw_now += 500u * XS1_TIMER_KHZ;
+                csd_power_task_tick();
+                break;
+#endif
         }
+        if (!got_midi) continue;
 #ifdef CSD_DIAG_TRACE
         /* Unconditional: an earlier placement inside the !waiting/!msg_open
          * guard hid every ack, which read like a missing ack. */
