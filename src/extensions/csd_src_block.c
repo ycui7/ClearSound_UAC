@@ -114,7 +114,11 @@ static volatile unsigned s_mode = CSD_SRC_MODE_NATIVE;
  * csd_AudioHwConfig, so a mode resolved inside AudioHwConfig is too late for
  * it. `want` therefore stays a boot-time constant (1 = convert every family
  * rate, no operator action); mode remains the data-path predicate. */
+#if defined(CSD_CLOCK_600MHZ) && (CSD_CLOCK_600MHZ)
+static volatile unsigned s_want = 0u;
+#else
 static volatile unsigned s_want = 1u;
+#endif
 /* Cold-path publisher for the armed-mic feed mailbox in csd_dsp.xc (see the
  * feed block there): every gate input (s_want/s_enabled/s_out_hz/s_bypass/
  * src_phases/s_tap) mutates only behind a function that calls this, so the
@@ -138,7 +142,12 @@ static volatile unsigned s_arm_gen  = 0u;
 
 void csd_src_set_mode(unsigned m)
 {
+#if defined(CSD_CLOCK_600MHZ) && (CSD_CLOCK_600MHZ)
+    (void)m;
+    const unsigned n = CSD_SRC_MODE_NATIVE;
+#else
     const unsigned n = m ? CSD_SRC_MODE_SRC : CSD_SRC_MODE_NATIVE;
+#endif
     if (n == s_mode) return;
     s_mode = n;
     s_arm_gen++;                     /* configuration generation (bench probes) */
@@ -150,6 +159,12 @@ unsigned csd_src_get_mode(void) { return s_mode; }
  * is a MODE request, applied at the next stream setup; nothing is armed live. */
 void csd_src_set_want(unsigned w)
 {
+#if defined(CSD_CLOCK_600MHZ) && (CSD_CLOCK_600MHZ)
+    (void)w;
+    s_want = 0u;
+    csd_src_set_mode(CSD_SRC_MODE_NATIVE);
+    return;
+#endif
     s_want = w ? 1u : 0u;
     s_arm_gen++;
     csd_src_push_feed_owner();

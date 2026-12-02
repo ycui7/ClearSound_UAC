@@ -73,6 +73,12 @@ static int v2_src_set(scpi_t *c)
         SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
+#if defined(CSD_CLOCK_600MHZ) && (CSD_CLOCK_600MHZ)
+    if (on) {
+        SCPI_ErrorPush(c, SCPI_ERROR_SETTINGS_CONFLICT);
+        return SCPI_RES_ERR;
+    }
+#endif
     /* THE BUG (2026-11-30). This handler used to stop at csd_diag_src_set(),
      * which only talks to tile[0]'s codec-grant interlock -- it does NOT touch
      * the audio path. The legacy DIAG:SRC:STATe handler has always followed it
