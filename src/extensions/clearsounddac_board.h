@@ -98,7 +98,13 @@ typedef enum
      * ring; GET returns {count, reg, val} for one index, reg 0x10000+r marks a
      * PLL/SYNC write. Appended per the positional-enum rule above. */
     AUDIOHW_CMD_REGS_CLEAR,
-    AUDIOHW_CMD_REGS_GET
+    AUDIOHW_CMD_REGS_GET,
+    AUDIOHW_CMD_DAC_STATUS_GET,
+    AUDIOHW_CMD_VOL_BTN_SET,
+    AUDIOHW_CMD_MUTE_SET_DIAG,
+    AUDIOHW_CMD_VOL_SET_DIAG,
+    AUDIOHW_CMD_THD_SET,
+    AUDIOHW_CMD_XTALK_SET
 } audioHwCmd_t;
 
 /** Starts an I2C master server task. Must be started *before* the tile[1] csd_AudioHwInit calls. 

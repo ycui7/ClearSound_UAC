@@ -401,3 +401,59 @@ int csd_diag_reg_write(unsigned reg, unsigned val)
     reg_writes++;
     return 1;
 }
+
+void csd_diag_dac_status_get(unsigned *out17)
+{
+    unsigned v[17];
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_DAC_STATUS_GET;
+        for (unsigned i = 0; i < 17u; i++) uc_audiohw_diag :> v[i];
+    }
+    for (unsigned i = 0; i < 17u; i++) out17[i] = v[i];
+}
+
+void csd_diag_vol_btn_set(unsigned mode, int val)
+{
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_VOL_BTN_SET;
+        uc_audiohw_diag <: mode;
+        uc_audiohw_diag <: (unsigned) val;
+    }
+}
+
+void csd_diag_mute_set(unsigned muted)
+{
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_MUTE_SET_DIAG;
+        uc_audiohw_diag <: muted;
+    }
+}
+
+void csd_diag_vol_set(int a_db, int dl_db)
+{
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_VOL_SET_DIAG;
+        uc_audiohw_diag <: (unsigned) a_db;
+        uc_audiohw_diag <: (unsigned) dl_db;
+    }
+}
+
+void csd_diag_thd_set(unsigned what, int v0, int v1)
+{
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_THD_SET;
+        uc_audiohw_diag <: what;
+        uc_audiohw_diag <: (unsigned) v0;
+        uc_audiohw_diag <: (unsigned) v1;
+    }
+}
+
+void csd_diag_xtalk_set(unsigned what, int v0, int v1)
+{
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_XTALK_SET;
+        uc_audiohw_diag <: what;
+        uc_audiohw_diag <: (unsigned) v0;
+        uc_audiohw_diag <: (unsigned) v1;
+    }
+}
