@@ -1,24 +1,15 @@
 #!/usr/bin/env python3
 """
-ClearSound DAC — End-to-End Bit-Perfect & SRC Phase-Traversal Qualification Test
+ClearSound DAC — Comprehensive 4-Mode Bit-Perfect & SRC Phase-Traversal Test Suite
 Requires hard-wired I2S loopback (DATA DAC0 pin 14 -> DATA ADC1 pin 32 routed to USB mic).
 
-Waveforms:
-  - Zero-mean 24-bit PRBS (exact 0 DC, broadband, distinct L != R).
+For each sample rate fs in {44.1, 48, 88.2, 96, 176.4, 192, 352.8, 384 kHz}, runs 4 cases:
+  1. Straight-through  (SRC=0, EQ=0): 0-LSB bit-perfect on zero-mean 24-bit PRBS (L != R)
+  2. EQ only           (SRC=0, EQ=1): 0-LSB bit-perfect at max allowed taps (pure delay)
+  3. Upsampler only    (SRC=1, EQ=0): full phase traversal 0..(ratio-1) on periodic zero-mean PRBS
+  4. EQ + Upsampler    (SRC=1, EQ=1): full phase traversal 0..(ratio-1) at max allowed taps
 
-Tests:
-  1. Native rates (352.8 kHz, 384 kHz) with max-length 192-tap pure-delay VPU FIR EQ:
-     verifies 0 differing bits on both L and R across ~350k+ stereo frames.
-  2. Upsampled rates (192 kHz 2x, 96 kHz 4x, 48 kHz 8x) with SRC active:
-     traverses all DEBUG:SRC:PHASe 0..(ratio-1) phases on a zero-mean periodic PRBS
-     (L != R), verifying:
-       - 0 period-to-period bit diffs on both L and R for every phase
-       - all `ratio` phases are distinct (catches stuck/broken phase selector)
-       - L != R (catches mono short / channel swap)
-  3. --inject-fault: proves the tester catches real hardware/DSP faults:
-       - 1-LSB EQ coefficient error (0x40000001 vs 0x40000000)
-       - L/R channel swap
-       - stuck SRC decimation phase
+Use --inject-fault to verify the tester catches +1 LSB EQ error, L/R swap, and stuck SRC phase.
 """
 import argparse
 import base64
@@ -30,6 +21,18 @@ import sys
 import tempfile
 import time
 import numpy as np
+
+# (fs, src_ratio, max_eq_taps)
+RATE_TABLE = [
+    (44100,  8, 2048),
+    (48000,  8, 2048),
+    (88200,  4,  768),
+    (96000,  4,  768),
+    (176400, 2,  192),
+    (192000, 2,  192),
+    (352800, 1,  192),
+    (384000, 1,  192),
+]
 
 
 class ScpiMidi:
@@ -62,11 +65,10 @@ class ScpiMidi:
 
 
 def make_zero_mean_prbs(n, seed):
-    """Zero-mean 24-bit MSB-aligned signed int32 PRBS (exact 0 DC)."""
+    """Zero-mean 24-bit MSB-aligned signed int32 PRBS (exact 0.0 DC)."""
     rng = np.random.default_rng(seed)
     half = n // 2
     vals = rng.integers(-(2**22), 2**22, size=half, dtype=np.int32)
-    # Pair each value with its negation and shuffle -> exact 0.0 DC
     paired = np.concatenate([vals, -vals])
     rng.shuffle(paired)
     return paired << 8
@@ -83,7 +85,12 @@ def upload_delay_fir(scpi, taps, delay, gain_q30=0x40000000):
     return scpi.query("SYST:ERR?")
 
 
-def test_native_bitperfect(scpi, alsa_dev, fs, taps=192, delay=95, gain_q30=0x40000000, swap_lr=False):
+def test_native_bitperfect(scpi, alsa_dev, fs, label, src_on, eq_on, taps=192, delay=95, gain_q30=0x40000000, swap_lr=False):
+    scpi.send(f"SRC:STATe {1 if src_on else 0}")
+    scpi.send(f"EQ:STATe {1 if eq_on else 0}")
+    if not eq_on:
+        scpi.send("EQ:KERnel:DEFault")
+
     n = fs * 2
     tx_l = make_zero_mean_prbs(n, seed=12345)
     tx_r = make_zero_mean_prbs(n, seed=67890)
@@ -100,7 +107,7 @@ def test_native_bitperfect(scpi, alsa_dev, fs, taps=192, delay=95, gain_q30=0x40
             stderr=subprocess.DEVNULL,
         )
         time.sleep(0.25)
-        err = upload_delay_fir(scpi, taps, delay, gain_q30=gain_q30)
+        err = upload_delay_fir(scpi, taps, delay, gain_q30=gain_q30) if eq_on else '0,"No error"'
         time.sleep(0.15)
         subprocess.run(
             ["arecord", "-D", alsa_dev, "-f", "S32_LE", "-c", "2", "-r", str(fs), "-t", "raw", "-d", "1", rx_path],
@@ -120,7 +127,7 @@ def test_native_bitperfect(scpi, alsa_dev, fs, taps=192, delay=95, gain_q30=0x40
                 match_off = idx - mid
                 break
         if match_off is None:
-            print(f"[FAIL] native fs={fs:6d} EQ({taps}t) err={err}: no exact alignment (0-LSB mismatch or L/R swap)")
+            print(f"[FAIL] fs={fs:6d} {label:16s} | err={err} | no exact alignment (0-LSB mismatch or L/R swap)")
             return False
         s0 = max(4096, -match_off)
         s1 = min(len(rx_l) - 4096, len(tx_l) - match_off)
@@ -128,7 +135,7 @@ def test_native_bitperfect(scpi, alsa_dev, fs, taps=192, delay=95, gain_q30=0x40
         diff_r = int(np.count_nonzero(rx_r[s0:s1] != tx_r[s0 + match_off : s1 + match_off]))
         ok = (diff_l == 0) and (diff_r == 0) and err.startswith("0,")
         tag = "PASS" if ok else "FAIL"
-        print(f"[{tag}] native fs={fs:6d} EQ({taps}t, d={delay}) | frames={s1-s0} | diff_L={diff_l} diff_R={diff_r}")
+        print(f"[{tag}] fs={fs:6d} {label:16s} | frames={s1-s0:6d} | diff_L={diff_l} diff_R={diff_r}")
         return ok
     finally:
         for fp in (tx_path, rx_path):
@@ -136,12 +143,15 @@ def test_native_bitperfect(scpi, alsa_dev, fs, taps=192, delay=95, gain_q30=0x40
                 os.unlink(fp)
 
 
-def test_upsampled_phases(scpi, alsa_dev, fs, ratio, period=256, stuck_phase=False):
-    scpi.send("EQ:KERnel:DEFault")
-    # Zero-mean periodic 24-bit PRBS, distinct L != R (exact 0.0 DC)
+def test_upsampled_phases(scpi, alsa_dev, fs, ratio, label, eq_on, taps, period=256, stuck_phase=False):
+    scpi.send("SRC:STATe 1")
+    scpi.send(f"EQ:STATe {1 if eq_on else 0}")
+    if not eq_on:
+        scpi.send("EQ:KERnel:DEFault")
+
     p_l = make_zero_mean_prbs(period, seed=11111)
     p_r = make_zero_mean_prbs(period, seed=22222)
-    reps = (fs * (ratio + 4)) // period + 1
+    reps = (fs * (ratio + 5)) // period + 1
     tx_l = np.tile(p_l, reps)
     tx_r = np.tile(p_r, reps)
     tx = np.column_stack([tx_l, tx_r]).ravel()
@@ -153,7 +163,9 @@ def test_upsampled_phases(scpi, alsa_dev, fs, ratio, period=256, stuck_phase=Fal
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(0.35)
+    time.sleep(0.30)
+    err = upload_delay_fir(scpi, taps, taps // 2 - 1) if eq_on else '0,"No error"'
+    time.sleep(0.15)
     phases_l, phases_r = [], []
     period_diffs_l, period_diffs_r = [], []
     try:
@@ -176,7 +188,6 @@ def test_upsampled_phases(scpi, alsa_dev, fs, ratio, period=256, stuck_phase=Fal
             seg_r2 = rx[16384 + period : 16384 + 2 * period, 1]
             period_diffs_l.append(int(np.count_nonzero(seg_l != seg_l2)))
             period_diffs_r.append(int(np.count_nonzero(seg_r != seg_r2)))
-            # Normalize phase origin by rolling max-abs sample to index 0 for distinctness check
             pk = int(np.argmax(np.abs(seg_l)))
             phases_l.append(np.roll(seg_l, -pk))
             phases_r.append(np.roll(seg_r, -pk))
@@ -186,11 +197,11 @@ def test_upsampled_phases(scpi, alsa_dev, fs, ratio, period=256, stuck_phase=Fal
         if os.path.exists(tx_path):
             os.unlink(tx_path)
 
-    # Check all `ratio` phases are distinct (catches stuck phase)
     distinct = len({ph.tobytes() for ph in phases_l})
     lr_distinct = all(not np.array_equal(l, r) for l, r in zip(phases_l, phases_r))
     ok = (
-        all(d == 0 for d in period_diffs_l)
+        err.startswith("0,")
+        and all(d == 0 for d in period_diffs_l)
         and all(d == 0 for d in period_diffs_r)
         and (distinct == ratio)
         and lr_distinct
@@ -198,19 +209,39 @@ def test_upsampled_phases(scpi, alsa_dev, fs, ratio, period=256, stuck_phase=Fal
     )
     tag = "PASS" if ok else "FAIL"
     print(
-        f"[{tag}] upsamp fs={fs:6d} ({ratio}x -> {fs*ratio} Hz) | "
-        f"period_diffs_L={period_diffs_l} R={period_diffs_r} | distinct_phases={distinct}/{ratio} | L!=R={lr_distinct}"
+        f"[{tag}] fs={fs:6d} {label:16s} | err={err} | "
+        f"period_diffs_L={period_diffs_l} R={period_diffs_r} | phases={distinct}/{ratio} | L!=R={lr_distinct}"
     )
     return ok
 
 
+def run_fs_quad(scpi, alsa_dev, fs, ratio, max_taps):
+    """Run all 4 modes for a single sample rate fs."""
+    res = []
+    # 1. Straight-through (SRC=0, EQ=0)
+    res.append(test_native_bitperfect(scpi, alsa_dev, fs, "1:StraightThru", src_on=False, eq_on=False))
+    # 2. EQ only (SRC=0, EQ=1 at max_taps)
+    res.append(test_native_bitperfect(scpi, alsa_dev, fs, f"2:EQ({max_taps}t)", src_on=False, eq_on=True, taps=max_taps, delay=max_taps // 2 - 1))
+    # 3. Upsampler only (SRC=1, EQ=0)
+    if ratio == 1:
+        res.append(test_native_bitperfect(scpi, alsa_dev, fs, "3:SRC(1x)", src_on=True, eq_on=False))
+    else:
+        res.append(test_upsampled_phases(scpi, alsa_dev, fs, ratio, f"3:SRC({ratio}x)", eq_on=False, taps=max_taps))
+    # 4. EQ + Upsampler both (SRC=1, EQ=1 at max_taps)
+    if ratio == 1:
+        res.append(test_native_bitperfect(scpi, alsa_dev, fs, f"4:EQ+SRC({max_taps}t)", src_on=True, eq_on=True, taps=max_taps, delay=max_taps // 2 - 1))
+    else:
+        res.append(test_upsampled_phases(scpi, alsa_dev, fs, ratio, f"4:EQ+SRC({max_taps}t)", eq_on=True, taps=max_taps))
+    return res
+
+
 def run_fault_injection(scpi, alsa_dev):
     print("--- Fault-Injection Self-Test (all 3 MUST be caught as FAIL) ---")
-    c1 = not test_native_bitperfect(scpi, alsa_dev, 384000, taps=192, delay=95, gain_q30=0x40000001)
+    c1 = not test_native_bitperfect(scpi, alsa_dev, 384000, "Fault:+1LSB", src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x40000001)
     print(f"  Fault 1 (+1 LSB EQ coeff): {'CAUGHT' if c1 else 'MISSED'}")
-    c2 = not test_native_bitperfect(scpi, alsa_dev, 384000, taps=192, delay=95, swap_lr=True)
+    c2 = not test_native_bitperfect(scpi, alsa_dev, 384000, "Fault:LRSwap", src_on=False, eq_on=True, taps=192, delay=95, swap_lr=True)
     print(f"  Fault 2 (L/R swap):        {'CAUGHT' if c2 else 'MISSED'}")
-    c3 = not test_upsampled_phases(scpi, alsa_dev, 192000, ratio=2, stuck_phase=True)
+    c3 = not test_upsampled_phases(scpi, alsa_dev, 192000, ratio=2, label="Fault:StuckPh", eq_on=False, taps=192, stuck_phase=True)
     print(f"  Fault 3 (stuck SRC phase): {'CAUGHT' if c3 else 'MISSED'}")
     return c1 and c2 and c3
 
@@ -219,27 +250,29 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--alsa", default="hw:4,0", help="ALSA device for DAC/ADC1 loopback")
     ap.add_argument("--midi", default="/dev/snd/midiC4D0", help="Raw MIDI device for SCPI")
+    ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates to run (default: all 8)")
     ap.add_argument("--inject-fault", action="store_true", help="Run negative fault-injection self-tests")
     args = ap.parse_args()
 
     scpi = ScpiMidi(args.midi)
     try:
         scpi.send("POWER:TIMEout -1")
-        scpi.send("EQ:STATe 1")
         if args.inject_fault:
             ok = run_fault_injection(scpi, args.alsa)
             scpi.send("DEBUG:SRC:PHASe AUTO")
             sys.exit(0 if ok else 1)
 
+        selected = [row for row in RATE_TABLE if (not args.fs or row[0] in args.fs)]
         results = []
-        for fs in (352800, 384000):
-            results.append(test_native_bitperfect(scpi, args.alsa, fs, taps=192, delay=95))
-        for fs, ratio in ((192000, 2), (96000, 4), (48000, 8)):
-            results.append(test_upsampled_phases(scpi, args.alsa, fs, ratio))
+        for fs, ratio, max_taps in selected:
+            results.extend(run_fs_quad(scpi, args.alsa, fs, ratio, max_taps))
         scpi.send("DEBUG:SRC:PHASe AUTO")
+        scpi.send("SRC:STATe 1")
     finally:
         scpi.close()
 
+    passed = sum(1 for r in results if r)
+    print(f"\nSUMMARY: {passed}/{len(results)} cases PASSED")
     sys.exit(0 if all(results) else 1)
 
 
