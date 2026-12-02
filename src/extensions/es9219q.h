@@ -88,6 +88,7 @@
 
 #define ES9219Q_GPIO12_CONFIG					(0x08)
 #define ES9219Q_MASTER_MODE_N_SYNC_CONFIG		(0x0A)
+#define ES9219Q_DPLL_BANDWIDTH					(0x0C)
 #define ES9219Q_THD_BYPASS_N_MONO_MODE			(0x0D)
 #define ES9219Q_BYPASS_THD              	    	(0 << 6)    //0: THD Comp Enable, 1: THD Comp Disabled
 #define ES9219Q_MONO_MODE                	    	(0 << 4)    //0: stereo, 1: mono

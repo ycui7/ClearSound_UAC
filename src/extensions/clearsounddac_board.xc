@@ -2341,6 +2341,9 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
     DAC_REGWRITE(ES9219Q_MASTER_MODE_N_SYNC_CONFIG,
                  (unsigned char)(0x02u |
                      (((mClk == (128u * samFreq)) ? 0x10u : 0x00u))));
+    /* DPLL_BW_SERIAL=15 (0xF, default 5) keeps the ASRC DPLL cleanly locked
+     * at 176.4/192 kHz (eliminates -67 dB 5-15 kHz sidebands -> -102 dB). */
+    DAC_REGWRITE(ES9219Q_DPLL_BANDWIDTH, 0xFAu);
 
     /* Report the frame clock we have actually configured, plus whether this
      * configuration FORCED it (the family-rate force above, not the host).
