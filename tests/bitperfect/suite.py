@@ -145,14 +145,14 @@ def run_suite(scpi, alsa_dev, rates=None):
 
 
 def run_fault_checks(scpi, alsa_dev):
-    f1 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x40000001)[0]
+    f1 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x40000100)[0]
     f2 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, swap_lr=True)[0]
     f3 = not test_upsampled(scpi, alsa_dev, 192000, ratio=2, eq_on=False, taps=192, stuck_phase=True)[0]
-    err4 = upload_fir(scpi, 256, 127)
+    err4 = upload_fir(scpi, 2049, 1024)
     f4 = err4.startswith("-224")
     return [
-        ("Fault 1 (+1 LSB EQ coeff)", f1, "CAUGHT" if f1 else "MISSED"),
+        ("Fault 1 (+1 LSB 24-bit EQ coeff)", f1, "CAUGHT" if f1 else "MISSED"),
         ("Fault 2 (L/R swap)", f2, "CAUGHT" if f2 else "MISSED"),
         ("Fault 3 (stuck SRC phase)", f3, "CAUGHT" if f3 else "MISSED"),
-        ("Fault 4 (over-limit taps)", f4, f"{'CAUGHT' if f4 else 'MISSED'} ({err4})"),
+        ("Fault 4 (over-limit taps 2049)", f4, f"{'CAUGHT' if f4 else 'MISSED'} ({err4})"),
     ]

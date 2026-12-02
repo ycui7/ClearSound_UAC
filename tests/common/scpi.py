@@ -49,6 +49,7 @@ class ScpiMidi:
 
 def upload_fir(scpi, taps, delay, gain_q30=0x40000000):
     """Upload a single-impulse FIR kernel of length `taps` via chunked EQ:KERnel:LOAD."""
+    scpi.send("*CLS")
     words = [0] * taps
     words[delay] = gain_q30
     chunk = 256

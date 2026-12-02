@@ -775,7 +775,7 @@ void csd_src_note_wire_rate(unsigned out_hz)
         csd_src_set_mode(CSD_SRC_MODE_NATIVE);
         return;
     }
-    if (s_out_hz != out_hz) {
+    if (s_out_hz != out_hz || s_bypass) {
         s_out_hz = out_hz; s_bypass = 0u;
         src_reconfigure(2u);     /* REVERT(s15-diag): site = wire accept */
     }

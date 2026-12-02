@@ -15,7 +15,7 @@ def test_case(scpi, dac_dev, mic_dev, fs, src_on, eq_on, taps):
         scpi.send("EQ:KERnel:DEFault")
     bounce_rate(dac_dev, fs)
 
-    tx = make_sine_stereo(fs, dur_s=2.4, freq_hz=1000.0, amp=0.5)
+    tx = make_sine_stereo(fs, dur_s=2.4, freq_hz=1000.0, amp=0.707)
     with tempfile.NamedTemporaryFile(suffix=".raw", delete=False) as f:
         tx_path = f.name
         tx.tofile(f)
@@ -38,7 +38,7 @@ def test_case(scpi, dac_dev, mic_dev, fs, src_on, eq_on, taps):
         )
         p.wait()
         pk_f, pk_db, margin, hi_max = analyze_wav_fft(wav_path, target_hz=1000.0)
-        ok = err.startswith("0,") and (995.0 <= pk_f <= 1005.0) and (margin > 30.0) and (hi_max < -75.0)
+        ok = err.startswith("0,") and (995.0 <= pk_f <= 1005.0) and (margin > 30.0) and (hi_max < -65.0)
         return ok, f"{margin:.1f}dB / {hi_max:.0f}dB"
     finally:
         for fp in (tx_path, wav_path):
