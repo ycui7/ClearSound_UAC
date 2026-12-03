@@ -93,13 +93,14 @@ cannot pass case 6.
 
 Before any new release (before tagging or `xflash`):
 
-1. **Full test suite scope** (must cover all 6 areas):
+1. **Full test suite scope** (must cover all 7 areas):
    1. **All SCPI commands** must pass (including clean version: `*IDN?` / `SYStem:FIRMware?` must never contain `dirty`).
    2. **Acoustic `fs` matrix** must pass (spur limit **−90 dB over 5–15 kHz**), with FFT plots saved.
    3. **Bit-perfect `fs` matrix** must pass, plus **Mixer Gain** verification (`0 dB` bit-perfect, `−6 dB` fails naive bit-perfect & −6.0 dB, `−20 dB`).
    4. **Fault-injection self-checks** verifying the test scripts catch errors in both #2 (acoustic) and #3 (bit-perfect).
    5. **SCPI parameter-range & error-code verification** testing valid parameter bounds and confirming the exact expected SCPI error codes are returned on out-of-range / invalid inputs.
    6. **Back-to-back DFU upgrade test** (run **last**, only after #1–#5 pass 100%): perform **two consecutive DFU upgrades** of the same release firmware image and verify the unit re-enumerates and responds cleanly to `*IDN?` after **both** upgrades, proving DFU functionality is intact.
+   7. **Documentation truth audit**: update all `.md` files to reflect the truth in the source code and walk through everything to confirm there are no inconsistencies.
 2. **Build and test BOTH clock rates** (`SystemFrequency="600MHz"` and `SystemFrequency="800MHz"` in `src/ClearSoundDac.xn`), and combine both runs (summary tables, 4-column SCPI command tree, and all acoustic FFT plots) into **one single release PDF** (`tests/combine_release_pdf.py`).
    - **600 MHz**:
      - Verify CMake reports `CSD_CLOCK_600MHZ=1, MAX_FREQ=192000, SRC disabled`.
