@@ -134,7 +134,7 @@ def main():
     )
     os.makedirs(plot_dir, exist_ok=True)
     with open(os.path.join(plot_dir, "report_data.json"), "w") as jf:
-        json.dump(report_data, jf, indent=2)
+        json.dump(report_data, jf, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
 
     pdf_path = os.path.join(plot_dir, f"ClearSound_Test_Report_{clk_label}.pdf")
     build_pdf_report(pdf_path, **report_data)
