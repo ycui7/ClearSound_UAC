@@ -177,9 +177,9 @@ def reg05_mclk_change_no_pop(scpi, dac, mic, src_enabled=True):
 
 
 def reg06_no_dirty_version(scpi):
-    """REG-06: Firmware *IDN? must not have a -dirty suffix on release builds."""
+    """REG-06: Firmware *IDN? must be valid and not have a -dirty suffix on release builds."""
     idn = scpi.query("*IDN?")
-    ok = "-dirty" not in idn.lower()
+    ok = ("clearsound" in idn.lower()) and ("-dirty" not in idn.lower())
     return ok, idn
 
 

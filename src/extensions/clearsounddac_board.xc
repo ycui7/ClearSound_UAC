@@ -1994,6 +1994,7 @@ void process_xscope(chanend xscope_data_in) {
  */
 void csd_AudioHwInit(const csd_config_t &config)
 {
+    csd_audiohw_lock();
     unsigned regVal = 0;
     uint8_t AnalogVolume = 0; 
     uint8_t UserVolummeL = 0, UserVolummeR = 0;  //0.5dB steps
@@ -2193,6 +2194,7 @@ void csd_AudioHwInit(const csd_config_t &config)
     //    DAC_REGREAD(reg, regVal);
     //     debug_printf("I2C_READ\tAddr: 0x%x\t(%d)\tValue: 0x%x\t(%d)\n", reg, reg, regVal, regVal );
     //}
+    csd_audiohw_unlock();
 }
 
 /* Configures the external audio hardware for the required sample frequency.
@@ -2216,7 +2218,8 @@ void xua_csd_record_forced(unsigned samFreq, unsigned mClk);
 extern void xua_csd_set_fabric_force(unsigned hz);
 void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
                         unsigned sampRes_DAC, unsigned sampRes_ADC)
-{    
+{
+    csd_audiohw_lock();
     assert(samFreq >= 22050);
 #ifdef CSD_GEN_EN
     /* Proof-of-execution for the rig: a leg that claims to have forced a
@@ -2498,14 +2501,17 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
         }
     }
 
+    csd_audiohw_unlock();
 }
 
 
 void csd_AudioHwConfig_Mute(void){
+    csd_audiohw_lock();
     DAC_REGWRITE    (ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,    (ES9219Q_FILTER_SHAPE | ES9219Q_BYPASS_OSF | ES9219Q_MUTE) );
     /* Allow ES9219Q soft-mute ramp to reach -inf dB while MCLK/BCLK are still
      * clean, before AudioHwConfig re-inits the Application PLL or codec regs. */
     delay_milliseconds(15);
+    csd_audiohw_unlock();
 }
 
 
@@ -2520,5 +2526,7 @@ void csd_AudioHwConfig_UnMute(void){
      * so this is the unmute ramp itself (reg 14 SOFT_START, never written;
      * see rig/softstart_probe.py), not a glitch at the mute edge. A hold
      * here is anti-evidence code; it stays out. */
+    csd_audiohw_lock();
     DAC_MUTE_RESYNC();
+    csd_audiohw_unlock();
 }

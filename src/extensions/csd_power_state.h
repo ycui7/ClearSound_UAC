@@ -114,4 +114,11 @@ unsigned csd_pw_trim_boot_should_write(unsigned q31);
 #define CSD_PW_CMD_VOL_RESTORE  0x43u  /* saved level back after re-init    */
 #define CSD_PW_CMD_AMP_ON       0x44u  /* AMP_EN high -- LAST in the wake   */
 
+/* Tile[1] lock serialising uc_audiohw chanend + sw_pll_fixed_clock access
+ * between AudioHub (csd_AudioHwConfig*) and csd_PowerAssistantTask
+ * (csd_AudioHwInit on IDLE wake). Prevents concurrent chanend token
+ * interleaving / deadlock when a host rate change overlaps IDLE wake. */
+void csd_audiohw_lock(void);
+void csd_audiohw_unlock(void);
+
 #endif /* __csd_power_state_h__ */

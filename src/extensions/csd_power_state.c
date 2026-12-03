@@ -4,6 +4,19 @@
  * read-modify-write to race), except the trim decision at the bottom.
  */
 #include "csd_power_state.h"
+#include <swlock.h>
+
+static swlock_t s_audiohw_lock = SWLOCK_INITIAL_VALUE;
+
+void csd_audiohw_lock(void)
+{
+    swlock_acquire(&s_audiohw_lock);
+}
+
+void csd_audiohw_unlock(void)
+{
+    swlock_release(&s_audiohw_lock);
+}
 #include "csd_gen.h"
 #include "csd_power.h"      /* the platform half of the idle-power contract */
 
