@@ -39,3 +39,6 @@ SINGLE_CALLER_INVENTORY.md
 libexec
 tests/results/
 .env
+
+# Machine-specific bench test configuration (copy from tests/bench_config.example.json)
+tests/bench_config.json

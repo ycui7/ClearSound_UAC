@@ -17,15 +17,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from acoustic import suite as acoustic_suite
 from bitperfect import suite as bp_suite
+from common.config import load_bench_config, stream0_path
 from common.pdf_report import build_pdf_report
 from common.scpi import ScpiMidi
 from regression import suite as reg_suite
 from scpi import suite as scpi_suite
 
 
-def detect_800mhz(stream_path="/proc/asound/card4/stream0"):
+def detect_800mhz(s0_path=None):
     try:
-        with open(stream_path, "r") as f:
+        with open(s0_path or stream0_path(), "r") as f:
             txt = f.read()
         return "384000" in txt
     except OSError:
@@ -54,17 +55,18 @@ def print_table(title, rows):
 
 
 def main():
+    cfg = load_bench_config()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dac", default="hw:4,0", help="ALSA device for DAC / ADC1 wire loopback")
-    ap.add_argument("--mic", default="plughw:3,0", help="ALSA device for bench acoustic mic")
-    ap.add_argument("--midi", default="/dev/snd/midiC4D0", help="Raw MIDI device for SCPI")
+    ap.add_argument("--dac", default=cfg["dac_alsa"], help="ALSA device for DAC / ADC1 wire loopback")
+    ap.add_argument("--mic", default=cfg["mic_alsa"], help="ALSA device for bench acoustic mic")
+    ap.add_argument("--midi", default=cfg["midi_dev"], help="Raw MIDI device for SCPI")
     ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates")
     ap.add_argument("--only", choices=["scpi", "wire", "acoustic", "regression"], help="Run only one suite")
     ap.add_argument("--no-fault-check", action="store_true", help="Skip trailing fault-injection checks")
     ap.add_argument("--plot-dir", default=None, help="Directory to save acoustic FFT PNGs")
     args = ap.parse_args()
 
-    is_800m = detect_800mhz()
+    is_800m = detect_800mhz(stream0_path(cfg))
     clk_label = "800MHz" if is_800m else "600MHz"
     rates = args.fs if args.fs else (None if is_800m else [44100, 48000, 88200, 96000, 176400, 192000])
 

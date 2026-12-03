@@ -1,0 +1,7 @@
+{
+  "dac_alsa": "hw:4,0",
+  "mic_alsa": "plughw:3,0",
+  "midi_dev": "/dev/snd/midiC4D0",
+  "dfu_serial": "8c5357f6",
+  "card_index": 4
+}

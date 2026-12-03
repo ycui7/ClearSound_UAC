@@ -86,8 +86,10 @@ def verify_alive(scpi, alsa_dev, fs, expect_src_blocks=True):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dac", default="hw:4,0")
-    ap.add_argument("--midi", default="/dev/snd/midiC4D0")
+    from common.config import load_bench_config
+    cfg = load_bench_config()
+    ap.add_argument("--dac", default=cfg["dac_alsa"])
+    ap.add_argument("--midi", default=cfg["midi_dev"])
     ap.add_argument("--cycles", type=int, default=30, help="Number of rapid switch cycles per mode")
     ap.add_argument("--burst-ms", type=int, default=40, help="Burst duration per switch (ms)")
     args = ap.parse_args()

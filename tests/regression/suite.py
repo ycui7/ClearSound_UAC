@@ -22,6 +22,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bitperfect import suite as bp_suite
+from common.config import load_bench_config, stream0_path
 from common.scpi import ScpiMidi
 
 
@@ -277,15 +278,16 @@ def run_suite(scpi, dac="hw:4,0", mic="plughw:3,0", src_enabled=True, allow_dirt
 
 
 def main():
+    cfg = load_bench_config()
     ap = argparse.ArgumentParser(description="ClearSound DAC Regression Test Suite")
-    ap.add_argument("--dac", default="hw:4,0")
-    ap.add_argument("--mic", default="plughw:3,0")
-    ap.add_argument("--midi", default="/dev/snd/midiC4D0")
+    ap.add_argument("--dac", default=cfg["dac_alsa"])
+    ap.add_argument("--mic", default=cfg["mic_alsa"])
+    ap.add_argument("--midi", default=cfg["midi_dev"])
     ap.add_argument("--allow-dirty", action="store_true", help="Allow -dirty firmware version during dev")
     args = ap.parse_args()
 
     try:
-        with open("/proc/asound/card4/stream0") as f:
+        with open(stream0_path(cfg)) as f:
             is_800m = "384000" in f.read()
     except OSError:
         is_800m = True
