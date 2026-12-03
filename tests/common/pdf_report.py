@@ -156,19 +156,27 @@ def build_pdf_report(
                 groups.append((grp, group_map[grp]))
             group_map[grp].append((name, ok, detail))
 
-        # Flatten into renderable rows: ("GROUP", title) or ("ROW", cmd, reply_err, status)
+        # Flatten into renderable rows: ("GROUP", title) or ("ROW", cmd, resp, expect, status)
         flat = []
         for grp, items in groups:
             g_pass = sum(1 for _, ok, _ in items if ok)
             flat.append(("GROUP", f"{grp}  ({g_pass}/{len(items)} PASS)"))
             for name, ok, detail in items:
                 if " -> " in detail:
-                    cmd_s, resp_s = detail.split(" -> ", 1)
+                    cmd_s, rest = detail.split(" -> ", 1)
                 else:
-                    cmd_s, resp_s = name, detail
-                if len(resp_s) > 105:
-                    resp_s = resp_s[:102] + "..."
-                flat.append(("ROW", cmd_s.strip(), resp_s.strip(), "PASS" if ok else "FAIL"))
+                    cmd_s, rest = name, detail
+                if " (expected " in rest and rest.endswith(")"):
+                    resp_s, exp_part = rest.rsplit(" (expected ", 1)
+                    exp_s = exp_part[:-1]
+                else:
+                    resp_s = rest
+                    exp_s = name
+                if len(resp_s) > 62:
+                    resp_s = resp_s[:59] + "..."
+                if len(exp_s) > 58:
+                    exp_s = exp_s[:55] + "..."
+                flat.append(("ROW", cmd_s.strip(), resp_s.strip(), exp_s.strip(), "PASS" if ok else "FAIL"))
 
         # Paginate across landscape pages
         row_h = 24
@@ -187,8 +195,8 @@ def build_pdf_report(
             )
             cy = 82
             # Column header
-            col_w = [360, 1080, 110]
-            headers = ["Command Issued", "Response / SYSTem:ERRor?", "Result"]
+            col_w = [340, 580, 520, 110]
+            headers = ["Command Issued", "Response / SYSTem:ERRor?", "Expectation", "Result"]
             cx = 50
             for h, w in zip(headers, col_w):
                 pdr.rectangle([cx, cy, cx + w, cy + 26], fill=(35, 55, 90), outline=(180, 180, 180))
@@ -203,13 +211,13 @@ def build_pdf_report(
                     pdr.text((58, cy + 4), item[1], fill=(20, 40, 80), font=f_th)
                     cy += row_h
                 else:
-                    _, cmd_s, resp_s, st_s = item
+                    _, cmd_s, resp_s, exp_s, st_s = item
                     bg = (255, 255, 255) if (idx % 2 == 0) else (248, 250, 253)
                     cx = 50
-                    for col_i, (val, w) in enumerate(zip([f"  ├─ {cmd_s}", resp_s, st_s], col_w)):
+                    for col_i, (val, w) in enumerate(zip([f"  ├─ {cmd_s}", resp_s, exp_s, st_s], col_w)):
                         cbg = bg
                         tcol = (25, 25, 25)
-                        if col_i == 2:
+                        if col_i == 3:
                             if val == "PASS":
                                 tcol = (15, 120, 45)
                             else:
