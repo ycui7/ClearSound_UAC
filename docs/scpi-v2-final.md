@@ -143,3 +143,8 @@ proof, SRC ON at 48/96/192 kHz, native at 384 kHz):
   active sample rate is rejected with `-224`.
 - **Chunked readback (`EQ` and `SRC`)**: `{EQ|SRC}:KERnel:READ? <offset>,<length>` (up to 512
   taps/chunk) → `<total_taps>,<offset>,<length>,<b64>`.
+
+## Release Notes & Runtime Additions (2026-12-02)
+- `DIAG:I2S:LOOPback <0|1>` / `DIAG:I2S:LOOPback?`: Runtime switch between normal ADC0 (`0`) and ADC1 wire loopback (`1`, pin 32 `XS1_PORT_1F`). Out-of-range values return `-224`.
+- `MIX:GAIN:USB` / `MIX:GAIN:FGEN`: Q15 fixed-point (`32768 = 1.0` unity, `16384 = -6.02 dB`, `3277 = -20.00 dB`), packed into one 32-bit atomic word.
+- **600 MHz builds** (`-DCSD_CLOCK_600MHZ=1` / `ClearSoundDac_600MHz.xn`): USB advertises `44.1k–192k` only (`MAX_FREQ=192000`), and `SRC:STATe 1` is rejected with `-221`.

@@ -2,7 +2,11 @@ cmake_minimum_required(VERSION 3.21)
 include($ENV{XMOS_CMAKE_PATH}/xcommon.cmake)
 project(ClearSoundDac)
 
-set(APP_HW_TARGET ClearSoundDac.xn)
+if(CSD_CLOCK_600MHZ)
+    set(APP_HW_TARGET ClearSoundDac_600MHz.xn)
+else()
+    set(APP_HW_TARGET ClearSoundDac.xn)
+endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/../deps.cmake)
 set(APP_PCA_ENABLE ON)

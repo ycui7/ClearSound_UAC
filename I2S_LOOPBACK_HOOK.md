@@ -76,3 +76,8 @@ same pattern (it pins `820fab5` and calls out the drift).
 - If the pin read returns a constant or all zeros, the wire is not connected where
   the .xn says it is — verify pin 32 against the package ball map before touching
   firmware again.
+
+## Runtime ADC1 Loopback Switch (2026-12-02)
+- `p_i2s_adc[0]` is restored to ADC0 (`XS1_PORT_1K`, pin 53) by default.
+- Dedicated `p_i2s_adc_lb` (`XS1_PORT_1F`, pin 32) is configured alongside `p_i2s_adc` before `start_clock(clk_audio_bclk)` in `lib_xua/src/core/ports/audioports.xc`.
+- Switch at runtime via SCPI: `DIAG:I2S:LOOPback 1` (ADC1 wire loopback) / `DIAG:I2S:LOOPback 0` (normal ADC0) / `DIAG:I2S:LOOPback?`.
