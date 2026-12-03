@@ -682,6 +682,11 @@ static void src_reconfigure_inner(void)
      * heap allocated + verified fine, bypass stuck at 1). */
 
     src_phases = 0u;
+    /* Quiesce any in-flight csd_src_feed() on csd_dsp_task before resetting
+     * ring/block state during an MCLK / rate-family change so src_filled and
+     * g_csd_ffilled can never race into a producer/consumer deadlock. */
+    s_snap_freeze = 1u;
+    { unsigned fw = 0u; while (s_in_feed && fw++ < 20000000u) { } }
     memset(src_in, 0, 2u * CSD_SRC_FRAME_ADVANCE * 4u);
     memset(src_q, 0, 2u * CSD_SRC_RING_WORDS * 4u);
     memset(src_q_cert, 0, 2u * CSD_SRC_RING_CERT_WORDS * 4u);
@@ -704,6 +709,7 @@ static void src_reconfigure_inner(void)
         src_rd[c] = 0u; src_occ[c] = 0u; src_last[c] = 0;
         src_popped[c] = 0u;
     }
+    s_snap_freeze = 0u;
     if (R < 2u || R > CSD_SRC_MAX_RATIO) return;
 
     /* Bank index: the table is ordered {r2, r4, r8} (3 entries) and R is a
@@ -1148,6 +1154,7 @@ void csd_src_feed(int l, int r)
         const unsigned capx = (cap < src_ring_w) ? cap : src_ring_w;
         /* REVERT(dp206): exact occupancy, not the racy occ[] RMW. */
         if (src_occ_of(0u) + fill > capx || src_occ_of(1u) + fill > capx) {
+            if (g_csd_ffilled < src_filled) g_csd_ffilled = src_filled;
             src_pushov++;
             s_in_feed = 0u;
             return;
