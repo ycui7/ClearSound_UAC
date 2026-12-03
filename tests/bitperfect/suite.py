@@ -110,6 +110,7 @@ def test_upsampled(scpi, alsa_dev, fs, ratio, eq_on, taps, period=256, stuck_pha
             phases_l.append(np.roll(seg_l, -pk))
             phases_r.append(np.roll(seg_r, -pk))
     finally:
+        scpi.send("DEBUG:SRC:PHASe AUTO")
         p.terminate()
         p.wait()
         if os.path.exists(tx_path):
