@@ -110,7 +110,7 @@ Before any new release (before tagging or `xflash`):
      - Verify USB advertises `44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000`.
      - Verify `SRC:STATe 1` succeeds (`0,"No error"`).
      - Run full `tests/run_all.py` (all 32 bit-perfect wire loopback + all 32 acoustic loopback + all 4 fault-injection checks + full SCPI command/range/error-code suite).
-3. **Zero errors allowed** — not a single error from either the **firmware** or the **test scripts**.
+3. **Zero errors allowed** — not a single error from either the **firmware** or the **test scripts**, and the firmware version (`*IDN?` / `SYStem:FIRMware?`) must **never** contain `dirty` (enforced by `tests/scpi/suite.py`).
 4. **Restart from the beginning on any error**: if *any* error is found in either firmware or test scripts during either clock run, fix it, commit the fix, and **restart the entire dual-clock build + full test suite process from step 1**.
 
 ## TODO

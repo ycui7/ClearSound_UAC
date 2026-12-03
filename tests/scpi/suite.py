@@ -42,7 +42,9 @@ def run_suite(scpi, src_enabled=True):
     try:
         # 1. IEEE 488.2 & System
         rec("IDN", _check_query(scpi, "*IDN?", lambda r: "ClearSound" in r or len(r) > 5))
+        rec("IDN clean (no dirty)", _check_query(scpi, "*IDN?", lambda r: "dirty" not in r.lower()))
         rec("SYST:FIRM?", _check_query(scpi, "SYStem:FIRMware?", lambda r: len(r) > 5))
+        rec("SYST:FIRM? clean (no dirty)", _check_query(scpi, "SYStem:FIRMware?", lambda r: "dirty" not in r.lower()))
         rec("SYST:PERS?", _check_query(scpi, "SYStem:PERSist?", lambda r: len(r) > 0))
         rec("Unknown cmd -> -113", _check_cmd(scpi, "FOO:BAR:BAZ?", "-113,"))
 
