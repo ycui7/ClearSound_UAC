@@ -169,3 +169,89 @@ def run_fault_checks(scpi, alsa_dev, src_enabled=True):
     finally:
         scpi.send("DIAG:I2S:LOOPback 0")
     return results
+
+
+def run_mixer_gain_checks(scpi, alsa_dev, fs=48000):
+    """Verify MIX:GAIN:USB at 0 dB (bit-perfect), -6 dB (fails naive BP, exact 0.5x), -20 dB."""
+    results = []
+    scpi.send("DIAG:I2S:LOOPback 1")
+    scpi.send("SRC:STATe 0")
+    scpi.send("EQ:STATe 0")
+    scpi.send("EQ:KERnel:DEFault")
+    try:
+        # 1. 0 dB (32768): must be bit-perfect
+        scpi.send("MIX:GAIN:USB 32768")
+        ok0, info0 = test_native(scpi, alsa_dev, fs, src_on=False, eq_on=False)
+        results.append(("MIX:GAIN:USB 0 dB (32768) bit-perfect", ok0, f"{'PASS' if ok0 else 'FAIL'} ({info0})"))
+
+        # 2. -6 dB (16384): must FAIL naive bit-perfect AND match -6.02 dB RMS
+        scpi.send("MIX:GAIN:USB 16384")
+        ok6_naive, _ = test_native(scpi, alsa_dev, fs, src_on=False, eq_on=False)
+        bounce_rate(alsa_dev, fs)
+        n_tx = int(fs * 1.0)
+        tx_l = make_zero_mean_prbs(n_tx, seed=7001)
+        tx_r = make_zero_mean_prbs(n_tx, seed=7002)
+        tx_inter = np.column_stack([tx_l, tx_r]).ravel()
+        with tempfile.NamedTemporaryFile(suffix=".raw", delete=False) as f:
+            tx_path = f.name
+            tx_inter.tofile(f)
+        try:
+            p = subprocess.Popen(
+                ["aplay", "-D", alsa_dev, "-f", "S32_LE", "-c", "2", "-r", str(fs), "-t", "raw", tx_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.15)
+            raw6 = subprocess.check_output(
+                ["arecord", "-D", alsa_dev, "-f", "S32_LE", "-c", "2", "-r", str(fs), "-d", "1", "-t", "raw"],
+                stderr=subprocess.DEVNULL,
+            )
+            p.wait()
+        finally:
+            if os.path.exists(tx_path):
+                os.unlink(tx_path)
+        rx6 = np.frombuffer(raw6, dtype=np.int32).reshape(-1, 2)
+        rms_tx = float(np.sqrt(np.mean((tx_l.astype(np.float64)) ** 2)))
+        rms_rx6 = float(np.sqrt(np.mean((rx6[4096:-4096, 0].astype(np.float64)) ** 2)))
+        db6 = 20.0 * np.log10((rms_rx6 + 1e-12) / (rms_tx + 1e-12))
+        ok6 = (not ok6_naive) and (-6.2 <= db6 <= -5.8)
+        results.append((
+            "MIX:GAIN:USB -6 dB (16384) fails naive BP & -6.0 dB",
+            ok6,
+            f"{'PASS' if ok6 else 'FAIL'} (naive_bp={'FAIL' if not ok6_naive else 'PASS'}, {db6:.2f} dB)",
+        ))
+
+        # 3. -20 dB (3277): must measure -20.0 +/- 0.2 dB
+        scpi.send("MIX:GAIN:USB 3277")
+        bounce_rate(alsa_dev, fs)
+        with tempfile.NamedTemporaryFile(suffix=".raw", delete=False) as f:
+            tx_path = f.name
+            tx_inter.tofile(f)
+        try:
+            p = subprocess.Popen(
+                ["aplay", "-D", alsa_dev, "-f", "S32_LE", "-c", "2", "-r", str(fs), "-t", "raw", tx_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.15)
+            raw20 = subprocess.check_output(
+                ["arecord", "-D", alsa_dev, "-f", "S32_LE", "-c", "2", "-r", str(fs), "-d", "1", "-t", "raw"],
+                stderr=subprocess.DEVNULL,
+            )
+            p.wait()
+        finally:
+            if os.path.exists(tx_path):
+                os.unlink(tx_path)
+        rx20 = np.frombuffer(raw20, dtype=np.int32).reshape(-1, 2)
+        rms_rx20 = float(np.sqrt(np.mean((rx20[4096:-4096, 0].astype(np.float64)) ** 2)))
+        db20 = 20.0 * np.log10((rms_rx20 + 1e-12) / (rms_tx + 1e-12))
+        ok20 = (-20.2 <= db20 <= -19.8)
+        results.append((
+            "MIX:GAIN:USB -20 dB (3277) attenuation",
+            ok20,
+            f"{'PASS' if ok20 else 'FAIL'} ({db20:.2f} dB)",
+        ))
+    finally:
+        scpi.send("MIX:GAIN:USB 32768")
+        scpi.send("DIAG:I2S:LOOPback 0")
+    return results

@@ -104,9 +104,10 @@ def main():
             print(f"\nFFT plots saved to: `{plot_dir}`")
 
         if all_ok and not args.no_fault_check and args.only is None:
-            print("\n### Negative / Fault-Injection Self-Test (all MUST be caught)\n")
+            print("\n### Negative / Fault-Injection & Mixer Gain Self-Test\n")
             faults = bp_suite.run_fault_checks(scpi, args.dac, src_enabled=is_800m)
             faults += acoustic_suite.run_fault_checks(scpi, args.dac, args.mic)
+            faults += bp_suite.run_mixer_gain_checks(scpi, args.dac)
             for name, ok, status in faults:
                 print(f"- {name}: **{status}**")
                 all_ok &= ok
