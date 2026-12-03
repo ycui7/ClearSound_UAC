@@ -21,6 +21,7 @@ import wave
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bitperfect import suite as bp_suite
 from common.scpi import ScpiMidi
 
 
@@ -181,6 +182,79 @@ def reg06_no_dirty_version(scpi):
     return ok, idn
 
 
+def _measure_wire_rms(dac, rate=48000):
+    """Play 1 kHz stereo sine to dac and capture ADC1 wire loopback RMS (dBFS)."""
+    n = int(rate * 1.2)
+    t = np.arange(n, dtype=np.float64) / rate
+    s = (0.5 * np.sin(2.0 * np.pi * 1000.0 * t) * 2147483647.0).astype(np.int32)
+    st = np.empty(n * 2, dtype=np.int32)
+    st[0::2] = s
+    st[1::2] = s
+    raw_path = "/tmp/reg07_tone.raw"
+    wav_path = "/tmp/reg07_wire.wav"
+    with open(raw_path, "wb") as f:
+        f.write(st.tobytes())
+
+    p = subprocess.Popen(
+        ["aplay", "-D", dac, "-f", "S32_LE", "-r", str(rate), "-c", "2", "-t", "raw", "-q", raw_path],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.25)
+    subprocess.run(
+        ["arecord", "-D", dac, "-f", "S32_LE", "-r", str(rate), "-c", "2", "-d", "1", wav_path],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    p.wait()
+    with wave.open(wav_path, "rb") as w:
+        raw = w.readframes(w.getnframes())
+    x = np.frombuffer(raw, dtype=np.int32).astype(np.float64).reshape(-1, 2) / 2147483648.0
+    seg = x[int(0.15 * rate):int(0.65 * rate), 0]
+    return 20.0 * np.log10(float(np.sqrt(np.mean(seg ** 2))) + 1e-12)
+
+
+def reg07_usb_volume_split(scpi, dac, src_enabled=True):
+    """REG-07: USB Master (ch 0) -> ES9219Q DAC reg 0x03 (I2S bit-perfect); Speaker (ch 1,2) -> XMOS mixer (DAC reg unchanged)."""
+    card = dac.split(":")[1].split(",")[0] if ":" in dac else "4"
+    if src_enabled:
+        scpi.send("SRC:STATe 0")
+    scpi.send("EQ:STATe 0")
+    scpi.send("DIAG:I2S:LOOPback 1")
+    try:
+        # Baseline: Master=0dB (numid=6 -> 192), Speaker=0dB (numid=5 -> 192,192)
+        subprocess.run(["amixer", "-c", card, "cset", "numid=6", "192"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["amixer", "-c", card, "cset", "numid=5", "192,192"], check=True, stdout=subprocess.DEVNULL)
+        time.sleep(0.1)
+        rms_0 = _measure_wire_rms(dac)
+        dac_v0 = _reg_read(scpi, 0x03)
+
+        # 1) Master = -12 dB (144) -> DAC reg 0x03 MUST attenuate, I2S wire MUST stay 100% bit-perfect
+        subprocess.run(["amixer", "-c", card, "cset", "numid=6", "144"], check=True, stdout=subprocess.DEVNULL)
+        time.sleep(0.1)
+        bp_ok, bp_info = bp_suite.test_native(scpi, dac, 48000, src_on=False, eq_on=False)
+        dac_vm = _reg_read(scpi, 0x03)
+        master_ok = (dac_vm > dac_v0) and bp_ok
+
+        # 2) Restore Master = 0 dB, set Speaker = -6 dB (168,168) -> DAC reg 0x03 MUST stay at dac_v0, I2S wire MUST drop ~-6 dB
+        subprocess.run(["amixer", "-c", card, "cset", "numid=6", "192"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["amixer", "-c", card, "cset", "numid=5", "168,168"], check=True, stdout=subprocess.DEVNULL)
+        time.sleep(0.1)
+        rms_s = _measure_wire_rms(dac)
+        dac_vs = _reg_read(scpi, 0x03)
+        spk_wire_delta = rms_s - rms_0
+        spk_ok = (dac_vs == dac_v0) and (-6.5 <= spk_wire_delta <= -5.5)
+
+        ok = master_ok and spk_ok
+        detail = (
+            f"Master(-12dB): dac0x03 0x{dac_v0:02X}->0x{dac_vm:02X} bp={'PASS' if bp_ok else 'FAIL'}({bp_info}); "
+            f"Speaker(-6dB): dac0x03=0x{dac_vs:02X} wire={spk_wire_delta:+.2f}dB"
+        )
+        return ok, detail
+    finally:
+        scpi.send("DIAG:I2S:LOOPback 0")
+        subprocess.run(["amixer", "-c", card, "cset", "numid=6", "192"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["amixer", "-c", card, "cset", "numid=5", "192,192"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def run_suite(scpi, dac="hw:4,0", mic="plughw:3,0", src_enabled=True, allow_dirty=False):
     results = []
     checks = [
@@ -189,6 +263,7 @@ def run_suite(scpi, dac="hw:4,0", mic="plughw:3,0", src_enabled=True, allow_dirt
         ("REG-03: Rapid MCLK/Rate Switch (no deadlock)", lambda: reg03_rapid_mclk_switch(scpi, dac, src_enabled)),
         ("REG-04: IDLE Power-Save Wake + fs Change", lambda: reg04_idle_wake_immediate_audio(scpi, dac, src_enabled)),
         ("REG-05: MCLK-Change Pop Suppression", lambda: reg05_mclk_change_no_pop(scpi, dac, mic, src_enabled)),
+        ("REG-07: USB Master(DAC) vs Speaker(Mixer) Split", lambda: reg07_usb_volume_split(scpi, dac, src_enabled)),
     ]
     if not allow_dirty:
         checks.append(("REG-06: Clean Firmware Version (no -dirty)", lambda: reg06_no_dirty_version(scpi)))
