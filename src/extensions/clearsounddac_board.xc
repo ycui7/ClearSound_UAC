@@ -2297,6 +2297,10 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
     csd_pw_note_rate(mClk);
 #endif
     sw_pll_fixed_clock(mClk);   /* lib_sw_pll pinned v2.4.1 (see note in AudioHwInit) */
+    /* Allow the Application PLL and MCLK output to settle before codec
+     * register updates and unmute (csd_AudioHwConfig_Mute already waited
+     * 15 ms for the ES9219Q soft-mute ramp to reach -inf dB). */
+    delay_milliseconds(15);
 
 #if PCM_DSP_EN
     /* DSP state re-seeds with the new rate family + stream DSD mode.
@@ -2499,6 +2503,9 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
 
 void csd_AudioHwConfig_Mute(void){
     DAC_REGWRITE    (ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,    (ES9219Q_FILTER_SHAPE | ES9219Q_BYPASS_OSF | ES9219Q_MUTE) );
+    /* Allow ES9219Q soft-mute ramp to reach -inf dB while MCLK/BCLK are still
+     * clean, before AudioHwConfig re-inits the Application PLL or codec regs. */
+    delay_milliseconds(15);
 }
 
 

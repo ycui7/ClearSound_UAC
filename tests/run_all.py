@@ -19,6 +19,7 @@ from acoustic import suite as acoustic_suite
 from bitperfect import suite as bp_suite
 from common.pdf_report import build_pdf_report
 from common.scpi import ScpiMidi
+from regression import suite as reg_suite
 from scpi import suite as scpi_suite
 
 
@@ -58,7 +59,7 @@ def main():
     ap.add_argument("--mic", default="plughw:3,0", help="ALSA device for bench acoustic mic")
     ap.add_argument("--midi", default="/dev/snd/midiC4D0", help="Raw MIDI device for SCPI")
     ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates")
-    ap.add_argument("--only", choices=["scpi", "wire", "acoustic"], help="Run only one suite")
+    ap.add_argument("--only", choices=["scpi", "wire", "acoustic", "regression"], help="Run only one suite")
     ap.add_argument("--no-fault-check", action="store_true", help="Skip trailing fault-injection checks")
     ap.add_argument("--plot-dir", default=None, help="Directory to save acoustic FFT PNGs")
     args = ap.parse_args()
@@ -103,6 +104,15 @@ def main():
             ac_rows = acoustic_suite.run_suite(scpi, args.dac, args.mic, rates=rates, src_enabled=is_800m, plot_dir=plot_dir)
             all_ok &= print_table("Table 2: Acoustic Loopback (Bench Mic)", ac_rows)
             print(f"\nFFT plots saved to: `{plot_dir}`")
+
+        if args.only in (None, "regression"):
+            reg_res = reg_suite.run_suite(scpi, args.dac, args.mic, src_enabled=is_800m)
+            reg_fails = [r for r in reg_res if not r[1]]
+            print(f"\n### Table 3: Maintained Regression Suite\n")
+            for name, ok, detail in reg_res:
+                print(f"- {'PASS' if ok else 'FAIL'} | {name} | {detail}")
+            print(f"\n**Subtotal**: {len(reg_res) - len(reg_fails)}/{len(reg_res)} PASSED")
+            all_ok &= (len(reg_fails) == 0)
 
         if all_ok and not args.no_fault_check and args.only is None:
             print("\n### Negative / Fault-Injection & Mixer Gain Self-Test\n")
