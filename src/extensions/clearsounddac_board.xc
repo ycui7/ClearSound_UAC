@@ -697,7 +697,18 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
             }
             pw_invalidate_vol_cache();
             vol_apply_all(i2c);
-            vol_apply_host_mute(host_muted, i2c);
+            /* Unconditionally restore reg 7 mute state: vol_apply_host_mute(host_muted)
+             * was a no-op because of its (muted != host_muted) dedupe check, leaving
+             * ES9219Q reg 7 stuck at 0xC1 (MUTED) after csd_AudioHwInit() on wake! */
+            csd_reg7_write(host_muted ? ES9219Q_MUTE : ES9219Q_UNMUTE, i2c);
+            /* Also restore 128FS_MODE (0x0A) and DPLL_BW (0x0C) for the active wire rate. */
+            if (s_hwcfg_samfreq > 0u) {
+                unsigned m = ((s_hwcfg_samfreq % 22050u) == 0u) ? 45158400u : 49152000u;
+                ES9219Q_REGWRITE(ES9219Q_MASTER_MODE_N_SYNC_CONFIG,
+                    (unsigned char)(0x02u | ((m == 128u * s_hwcfg_samfreq) ? 0x10u : 0x00u)), i2c);
+                ES9219Q_REGWRITE(ES9219Q_DPLL_BANDWIDTH,
+                    (unsigned char)((m == 256u * s_hwcfg_samfreq) ? 0xFAu : 0x5Au), i2c);
+            }
             pw_down = 0u;          /* ordered after the assistant's re-init */
             break;
         case CSD_PW_CMD_AMP_ON:
