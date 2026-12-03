@@ -38,3 +38,4 @@ csd-js-tester/rig/.trim_dfu_expect
 SINGLE_CALLER_INVENTORY.md
 libexec
 tests/results/
+.env
