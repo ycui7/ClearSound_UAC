@@ -105,7 +105,7 @@ def main():
 
         if all_ok and not args.no_fault_check and args.only is None:
             print("\n### Negative / Fault-Injection Self-Test (all MUST be caught)\n")
-            faults = bp_suite.run_fault_checks(scpi, args.dac)
+            faults = bp_suite.run_fault_checks(scpi, args.dac, src_enabled=is_800m)
             faults += acoustic_suite.run_fault_checks(scpi, args.dac, args.mic)
             for name, ok, status in faults:
                 print(f"- {name}: **{status}**")

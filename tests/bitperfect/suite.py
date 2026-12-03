@@ -128,7 +128,7 @@ def test_upsampled(scpi, alsa_dev, fs, ratio, eq_on, taps, period=256, stuck_pha
     return ok, f"{distinct}/{ratio}ph, pd={max(pdiffs_l + pdiffs_r)}"
 
 
-def run_suite(scpi, alsa_dev, rates=None):
+def run_suite(scpi, alsa_dev, rates=None, src_enabled=True):
     scpi.send("DIAG:I2S:LOOPback 1")
     rows = []
     selected = [r for r in RATE_TABLE if (not rates or r[0] in rates)]
@@ -136,7 +136,10 @@ def run_suite(scpi, alsa_dev, rates=None):
         for fs, ratio, max_taps in selected:
             c1 = test_native(scpi, alsa_dev, fs, src_on=False, eq_on=False)
             c2 = test_native(scpi, alsa_dev, fs, src_on=False, eq_on=True, taps=max_taps, delay=max_taps // 2 - 1)
-            if ratio == 1:
+            if not src_enabled:
+                c3 = (True, "N/A (600M)")
+                c4 = (True, "N/A (600M)")
+            elif ratio == 1:
                 c3 = test_native(scpi, alsa_dev, fs, src_on=True, eq_on=False)
                 c4 = test_native(scpi, alsa_dev, fs, src_on=True, eq_on=True, taps=max_taps, delay=max_taps // 2 - 1)
             else:
@@ -148,19 +151,21 @@ def run_suite(scpi, alsa_dev, rates=None):
     return rows
 
 
-def run_fault_checks(scpi, alsa_dev):
+def run_fault_checks(scpi, alsa_dev, src_enabled=True):
     scpi.send("DIAG:I2S:LOOPback 1")
+    fs_chk = 384000 if src_enabled else 192000
+    results = []
     try:
-        f1 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x20000000)[0]
-        f2 = not test_native(scpi, alsa_dev, 384000, src_on=False, eq_on=True, taps=192, delay=95, swap_lr=True)[0]
-        f3 = not test_upsampled(scpi, alsa_dev, 192000, ratio=2, eq_on=False, taps=192, stuck_phase=True)[0]
+        f1 = not test_native(scpi, alsa_dev, fs_chk, src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x20000000)[0]
+        results.append(("Fault 1 (-6 dB EQ gain mismatch)", f1, "CAUGHT" if f1 else "MISSED"))
+        f2 = not test_native(scpi, alsa_dev, fs_chk, src_on=False, eq_on=True, taps=192, delay=95, swap_lr=True)[0]
+        results.append(("Fault 2 (L/R swap)", f2, "CAUGHT" if f2 else "MISSED"))
+        if src_enabled:
+            f3 = not test_upsampled(scpi, alsa_dev, 192000, ratio=2, eq_on=False, taps=192, stuck_phase=True)[0]
+            results.append(("Fault 3 (stuck SRC phase)", f3, "CAUGHT" if f3 else "MISSED"))
         err4 = upload_fir(scpi, 2049, 1024)
         f4 = err4.startswith("-224")
+        results.append(("Fault 4 (over-limit taps 2049)", f4, f"{'CAUGHT' if f4 else 'MISSED'} ({err4})"))
     finally:
         scpi.send("DIAG:I2S:LOOPback 0")
-    return [
-        ("Fault 1 (-6 dB EQ gain mismatch)", f1, "CAUGHT" if f1 else "MISSED"),
-        ("Fault 2 (L/R swap)", f2, "CAUGHT" if f2 else "MISSED"),
-        ("Fault 3 (stuck SRC phase)", f3, "CAUGHT" if f3 else "MISSED"),
-        ("Fault 4 (over-limit taps 2049)", f4, f"{'CAUGHT' if f4 else 'MISSED'} ({err4})"),
-    ]
+    return results
