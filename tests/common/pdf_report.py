@@ -135,6 +135,93 @@ def build_pdf_report(
 
     pages.append(p1)
 
+    # ---------------- SCPI Tree-Structured Command Result Pages ----------------
+    if scpi_res:
+        # Group SCPI results by subsystem tree prefix (e.g. SYST, DAC:MUTe, DAC:THD, SRC, EQ, ...)
+        groups = []
+        group_map = {}
+        for name, ok, detail in scpi_res:
+            cmd = detail.split(" -> ", 1)[0].strip()
+            parts = cmd.split(":")
+            if cmd.startswith("*"):
+                grp = "IEEE 488.2 (*)"
+            elif len(parts) >= 2 and parts[0].upper() in ("DAC", "DIAG", "AMP", "MIX"):
+                grp = f"{parts[0]}:{parts[1].rstrip('?')}"
+            elif parts[0].upper() in ("FOO",):
+                grp = "Error Handling (Unknown Header)"
+            else:
+                grp = parts[0].rstrip("?")
+            if grp not in group_map:
+                group_map[grp] = []
+                groups.append((grp, group_map[grp]))
+            group_map[grp].append((name, ok, detail))
+
+        # Flatten into renderable rows: ("GROUP", title) or ("ROW", cmd, reply_err, status)
+        flat = []
+        for grp, items in groups:
+            g_pass = sum(1 for _, ok, _ in items if ok)
+            flat.append(("GROUP", f"{grp}  ({g_pass}/{len(items)} PASS)"))
+            for name, ok, detail in items:
+                if " -> " in detail:
+                    cmd_s, resp_s = detail.split(" -> ", 1)
+                else:
+                    cmd_s, resp_s = name, detail
+                if len(resp_s) > 105:
+                    resp_s = resp_s[:102] + "..."
+                flat.append(("ROW", cmd_s.strip(), resp_s.strip(), "PASS" if ok else "FAIL"))
+
+        # Paginate across landscape pages
+        row_h = 24
+        max_y = H - 50
+        scpi_page_num = 0
+        idx = 0
+        while idx < len(flat):
+            scpi_page_num += 1
+            pg = Image.new("RGB", (W, H), (255, 255, 255))
+            pdr = ImageDraw.Draw(pg)
+            pdr.text(
+                (50, 32),
+                f"SCPI Command Tree Results — Page {scpi_page_num} ({clk_label})",
+                fill=(20, 30, 50),
+                font=f_title,
+            )
+            cy = 82
+            # Column header
+            col_w = [360, 1080, 110]
+            headers = ["Command Issued", "Response / SYSTem:ERRor?", "Result"]
+            cx = 50
+            for h, w in zip(headers, col_w):
+                pdr.rectangle([cx, cy, cx + w, cy + 26], fill=(35, 55, 90), outline=(180, 180, 180))
+                pdr.text((cx + 6, cy + 5), h, fill=(255, 255, 255), font=f_th)
+                cx += w
+            cy += 26
+
+            while idx < len(flat) and cy + row_h <= max_y:
+                item = flat[idx]
+                if item[0] == "GROUP":
+                    pdr.rectangle([50, cy, 50 + sum(col_w), cy + row_h], fill=(228, 236, 248), outline=(190, 200, 220))
+                    pdr.text((58, cy + 4), item[1], fill=(20, 40, 80), font=f_th)
+                    cy += row_h
+                else:
+                    _, cmd_s, resp_s, st_s = item
+                    bg = (255, 255, 255) if (idx % 2 == 0) else (248, 250, 253)
+                    cx = 50
+                    for col_i, (val, w) in enumerate(zip([f"  ├─ {cmd_s}", resp_s, st_s], col_w)):
+                        cbg = bg
+                        tcol = (25, 25, 25)
+                        if col_i == 2:
+                            if val == "PASS":
+                                tcol = (15, 120, 45)
+                            else:
+                                cbg = (255, 232, 232)
+                                tcol = (190, 25, 25)
+                        pdr.rectangle([cx, cy, cx + w, cy + row_h], fill=cbg, outline=(220, 220, 220))
+                        pdr.text((cx + 6, cy + 4), val, fill=tcol, font=f_td)
+                        cx += w
+                    cy += row_h
+                idx += 1
+            pages.append(pg)
+
     # ---------------- Pages 2..N: 2x2 Acoustic FFT Plot Grids per fs ----------------
     if ac_rows and plot_dir and os.path.isdir(plot_dir):
         mode_tags = ["1_st", "2_eq", "3_src", "4_eq_src"]
