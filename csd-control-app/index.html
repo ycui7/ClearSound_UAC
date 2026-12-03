@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClearSound DAC Control</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand" data-i18n="appTitle">ClearSound DAC Control</span>
+    <span id="connBadge" class="badge" data-i18n="notConnected">Not connected</span>
+    <span id="sideBadge" class="badge mono" style="display:none"></span>
+
+    <div class="row" style="margin:0">
+      <button id="btnToggleMute" disabled data-i18n="mute">MUTE</button>
+      <button id="btnToggleEq" disabled data-i18n="eq">EQ</button>
+      <button id="btnToggleSrc" disabled data-i18n="src">SRC</button>
+    </div>
+
+    <span class="spacer"></span>
+
+    <select id="transportSelect" title="MIDI Transport">
+      <option value="webmidi" data-i18n="transportClientMidi">Client (Browser Web MIDI)</option>
+      <option value="serverws" data-i18n="transportServerMidi">Server (Host RawMIDI Bridge)</option>
+      <option value="webusb" data-i18n="transportClientUsb">Client (Browser WebUSB)</option>
+      <option value="mock" data-i18n="transportMock">Mock Simulator</option>
+    </select>
+    <button id="btnConnect" class="primary" data-i18n="connect">Connect</button>
+    <button id="btnRefresh" disabled data-i18n="refresh">Refresh</button>
+
+    <select id="themeSelect" title="Theme">
+      <option value="system" data-i18n="themeSystem">System</option>
+      <option value="light" data-i18n="themeLight">Light</option>
+      <option value="dark" data-i18n="themeDark">Dark</option>
+    </select>
+    <button id="btnLang" class="mono">EN / 中文</button>
+  </header>
+
+  <main class="grid-main">
+    <!-- Device Status & Clocks -->
+    <section class="card">
+      <h2><span data-i18n="sampleRate">DAC Status & Clocks</span></h2>
+      <div class="kv-grid">
+        <div class="kv"><div class="k" data-i18n="serial">Serial</div><div class="v mono" id="stSerial">–</div></div>
+        <div class="kv"><div class="k" data-i18n="firmware">Firmware</div><div class="v mono" id="stFw">–</div></div>
+        <div class="kv"><div class="k" data-i18n="sampleRate">Sample Rate</div><div class="v mono" id="stRate">–</div></div>
+        <div class="kv"><div class="k" data-i18n="mclk">MCLK</div><div class="v mono" id="stMclk">–</div></div>
+        <div class="kv"><div class="k" data-i18n="hostVol">Host Volume</div><div class="v mono" id="stHostVol">–</div></div>
+        <div class="kv"><div class="k" data-i18n="btnVol">Button Offset</div><div class="v mono" id="stBtnVol">–</div></div>
+        <div class="kv"><div class="k" data-i18n="codecVol">Codec Regs</div><div class="v mono" id="stCodecVol">–</div></div>
+        <div class="kv"><div class="k" data-i18n="eq">EQ</div><div class="v mono" id="stEq">–</div></div>
+      </div>
+    </section>
+
+    <!-- Volume, Button Offset, L/R Trim & Built-In Filter -->
+    <section class="card">
+      <h2><span data-i18n="lrOffset">Volume, L/R Offset & Built-in Filter</span></h2>
+      <div class="row">
+        <span data-i18n="btnVol">Button Offset</span>:
+        <button id="btnVolDown" disabled>-1 dB</button>
+        <button id="btnVolUp" disabled>+1 dB</button>
+        <button id="btnVolReset" disabled>0 dB</button>
+        <span id="btnVolVal" class="mono">0 dB</span>
+      </div>
+      <div class="row">
+        <label><span data-i18n="left">Left</span> (0.125 dB):</label>
+        <input id="trimL" type="number" min="-256" max="0" value="0" style="width:70px">
+        <label><span data-i18n="right">Right</span>:</label>
+        <input id="trimR" type="number" min="-256" max="0" value="0" style="width:70px">
+        <label><input id="trimLink" type="checkbox" checked> <span data-i18n="linkLR">Link</span></label>
+        <button id="btnApplyTrim" disabled data-i18n="apply">Apply</button>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:10px 0">
+      <div class="row">
+        <span data-i18n="dacFilter">DAC Built-in Filter (ES9219Q)</span>:
+        <button id="btnFilterLin" disabled data-i18n="filterLin">Linear Phase Fast</button>
+        <button id="btnFilterHyb" disabled data-i18n="filterHyb">Hybrid Fast</button>
+      </div>
+    </section>
+
+    <!-- THD & Crosstalk Compensation -->
+    <section class="card">
+      <h2><span data-i18n="thdComp">THD & Crosstalk Compensation</span></h2>
+      <div class="row">
+        <strong data-i18n="thdComp">THD</strong>
+        <button id="btnThdToggle" disabled>–</button>
+        <span class="hint">C2 L/R:</span>
+        <input id="thdC2L" type="number" min="-32768" max="32767" value="0" style="width:76px">
+        <input id="thdC2R" type="number" min="-32768" max="32767" value="0" style="width:76px">
+        <button id="btnApplyC2" disabled data-i18n="apply">Apply</button>
+      </div>
+      <div class="row">
+        <span class="hint">C3 L/R:</span>
+        <input id="thdC3L" type="number" min="-32768" max="32767" value="0" style="width:76px">
+        <input id="thdC3R" type="number" min="-32768" max="32767" value="0" style="width:76px">
+        <button id="btnApplyC3" disabled data-i18n="apply">Apply</button>
+      </div>
+      <div class="row">
+        <strong data-i18n="xtalkComp">Crosstalk</strong>
+        <button id="btnXtalkToggle" disabled>–</button>
+        <span class="hint">Scale L/R:</span>
+        <input id="xtalkL" type="number" min="-32768" max="32767" value="0" style="width:76px">
+        <input id="xtalkR" type="number" min="-32768" max="32767" value="0" style="width:76px">
+        <button id="btnApplyXtalk" disabled data-i18n="apply">Apply</button>
+      </div>
+    </section>
+
+    <!-- Mixer Volume & Persistence -->
+    <section class="card">
+      <h2><span data-i18n="mixerSetup">Mixer Volume & Persistence</span></h2>
+      <div class="row">
+        <label data-i18n="usbGain">USB Gain</label>
+        <input id="mixUsbSlider" type="range" min="0" max="65535" value="32768" style="flex:1">
+        <span id="mixUsbVal" class="mono" style="width:90px">0.0 dB</span>
+      </div>
+      <div class="row">
+        <label data-i18n="fgenGain">FGEN Gain</label>
+        <input id="mixFgenSlider" type="range" min="0" max="65535" value="32768" style="flex:1">
+        <span id="mixFgenVal" class="mono" style="width:90px">0.0 dB</span>
+      </div>
+      <div class="row">
+        <button id="btnMixUsbOnly" disabled>USB Only</button>
+        <button id="btnMixFgenOnly" disabled>FGEN Only</button>
+        <button id="btnMixUnity" disabled>Unity (0dB+0dB)</button>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:10px 0">
+      <div class="row">
+        <strong data-i18n="persistence">Persistence</strong>
+        <span id="persistInfo" class="mono hint">–</span>
+      </div>
+      <div class="row">
+        <button id="btnPersistLoad" disabled data-i18n="loadFlash">Reload Flash</button>
+        <button id="btnPersistSave" disabled data-i18n="saveFlash">Override & Save Flash</button>
+        <button id="btnPersistReset" disabled class="danger" data-i18n="resetFlash">Reset Defaults</button>
+      </div>
+    </section>
+
+    <!-- FGEN Control Center -->
+    <section class="card wide">
+      <h2>
+        <span data-i18n="fgenControl">Function Generator (FGEN)</span>
+        <span id="fgenStatusBadge" class="badge mono">OFF</span>
+      </h2>
+      <div class="row">
+        <button id="btnFgenOff" class="danger" disabled data-i18n="fgenOff">FGEN OFF</button>
+        <label data-i18n="amplitude">Amplitude (dBFS)</label>
+        <input id="fgenAmpDb" type="range" min="-96" max="0" step="0.5" value="-6" style="width:180px">
+        <span id="fgenAmpVal" class="mono">-6.0 dBFS</span>
+        <label data-i18n="sampleRate">fs</label>
+        <select id="fgenFs">
+          <option value="44100">44.1 kHz</option>
+          <option value="48000" selected>48 kHz</option>
+          <option value="88200">88.2 kHz</option>
+          <option value="96000">96 kHz</option>
+          <option value="176400">176.4 kHz</option>
+          <option value="192000">192 kHz</option>
+        </select>
+      </div>
+
+      <div class="hint" data-i18n="sineRow">Sine (Continuous)</div>
+      <div class="matrix-grid" id="sineMatrix"></div>
+
+      <div class="hint" data-i18n="squareRow">Square (Continuous)</div>
+      <div class="matrix-grid" id="squareMatrix"></div>
+
+      <div class="row" style="margin-top:10px">
+        <strong data-i18n="sweepTitle">Frequency Sweep (100 Hz – 20 kHz)</strong>
+        <select id="sweepDomain">
+          <option value="LOG" selected data-i18n="sweepLog">Logarithmic</option>
+          <option value="LIN" data-i18n="sweepLin">Linear</option>
+        </select>
+        <label data-i18n="sweepPeriod">Period (s)</label>
+        <input id="sweepPeriodSec" type="number" min="0.1" max="60" step="0.1" value="3.0" style="width:70px">
+        <label><input id="sweepRepeat" type="checkbox"> <span data-i18n="sweepRepeat">Repeat</span></label>
+        <button id="btnSweepStart" class="primary" disabled data-i18n="sweepStart">Start Sweep</button>
+      </div>
+
+      <div class="row">
+        <strong data-i18n="impulseTitle">Repeated Impulse (IR Measurement)</strong>
+        <span class="badge warn" data-i18n="impulseDeferred">Deferred — pending firmware FGEN:IMPulse</span>
+      </div>
+    </section>
+
+    <!-- EQ Switcher, Generator & Local Simulator -->
+    <section class="card wide">
+      <h2><span data-i18n="eqSwitcher">One-Click EQ Switcher, Kernel Generator & Local Simulator</span></h2>
+      <div class="row" id="eqSlotBar">
+        <button id="btnEqFlat" class="active-eq" disabled data-i18n="flatBypass">Flat / Bypass (Unity)</button>
+      </div>
+
+      <div class="row" style="margin-top:10px">
+        <label>Taps:</label>
+        <input id="eqTaps" type="number" min="3" max="2048" step="2" value="255" style="width:80px">
+        <label>Phase:</label>
+        <select id="eqPhase">
+          <option value="linear">Linear</option>
+          <option value="minimum">Minimum</option>
+        </select>
+        <label>Window:</label>
+        <select id="eqWindow">
+          <option value="kaiser">Kaiser</option>
+          <option value="hann">Hann</option>
+          <option value="blackman">Blackman-Harris</option>
+        </select>
+        <button id="btnAddBand">+ PEQ Band</button>
+        <button id="btnSaveEqSlot" data-i18n="saveSlot">Save to EQ Slot</button>
+        <button id="btnApplyEqDac" class="primary" disabled data-i18n="applyToDac">Apply Kernel to DAC</button>
+        <span id="eqSimBadge" class="badge ok">SAFE</span>
+      </div>
+
+      <div id="peqBands"></div>
+      <canvas id="eqPlot" class="sim-plot" width="900" height="220"></canvas>
+    </section>
+
+    <!-- SCPI Console -->
+    <section class="card wide">
+      <h2>
+        <span data-i18n="scpiConsole">SCPI Console</span>
+        <button id="btnClearLog" data-i18n="clear">Clear</button>
+      </h2>
+      <div id="scpiLog" class="mono"></div>
+      <div class="row">
+        <input id="scpiCmd" type="text" placeholder="*IDN?" class="mono" style="flex:1">
+        <button id="btnSendCmd" disabled data-i18n="send">Send</button>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>

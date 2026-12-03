@@ -1,0 +1,12 @@
+{
+  "name": "csd-control-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ClearSound DAC MIDI-SCPI Control App (pure JS/HTML/CSS + Node.js)",
+  "scripts": {
+    "start": "node serve.mjs",
+    "test": "node --test tests/*.mjs",
+    "test:buttons": "node tests/cli_button_test.mjs"
+  }
+}
