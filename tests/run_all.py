@@ -9,6 +9,7 @@ Covers all 5 release-gate areas:
 """
 import argparse
 import datetime
+import json
 import os
 import sys
 
@@ -120,9 +121,7 @@ def main():
     finally:
         scpi.close()
 
-    pdf_path = os.path.join(plot_dir, f"ClearSound_Test_Report_{clk_label}.pdf")
-    build_pdf_report(
-        pdf_path,
+    report_data = dict(
         fw_idn=fw_idn,
         clk_label=clk_label,
         timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -133,6 +132,12 @@ def main():
         faults=faults,
         plot_dir=plot_dir,
     )
+    os.makedirs(plot_dir, exist_ok=True)
+    with open(os.path.join(plot_dir, "report_data.json"), "w") as jf:
+        json.dump(report_data, jf, indent=2)
+
+    pdf_path = os.path.join(plot_dir, f"ClearSound_Test_Report_{clk_label}.pdf")
+    build_pdf_report(pdf_path, **report_data)
     print(f"\nPDF report saved to: `{pdf_path}`")
 
     sys.exit(0 if all_ok else 1)

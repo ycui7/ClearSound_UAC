@@ -42,8 +42,7 @@ def _draw_table(dr, x, y, headers, rows, col_widths, font_h, font_r, row_h=28):
     return y
 
 
-def build_pdf_report(
-    out_pdf,
+def build_section_pages(
     *,
     fw_idn,
     clk_label,
@@ -55,7 +54,7 @@ def build_pdf_report(
     faults,
     plot_dir,
 ):
-    """Build a multi-page Letter-landscape PDF with summary tables and 2x2 FFT grids."""
+    """Build PIL Image pages for one clock rate (summary + SCPI tree + 2x2 FFT grids)."""
     W, H = 1650, 1275  # 11 x 8.5 in @ 150 DPI (landscape)
     f_title = _load_font(30, bold=True)
     f_sub = _load_font(18, bold=False)
@@ -248,6 +247,22 @@ def build_pdf_report(
                     pg.paste(im, coords[idx])
             pages.append(pg)
 
+    return pages
+
+
+def build_pdf_report(out_pdf, **kwargs):
+    """Build a multi-page Letter-landscape PDF for a single clock rate."""
+    pages = build_section_pages(**kwargs)
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
     pages[0].save(out_pdf, "PDF", resolution=150.0, save_all=True, append_images=pages[1:])
+    return out_pdf
+
+
+def build_combined_pdf_report(out_pdf, sections):
+    """Build one combined multi-page PDF from multiple clock-rate section dicts (e.g. 600MHz + 800MHz)."""
+    all_pages = []
+    for sec in sections:
+        all_pages.extend(build_section_pages(**sec))
+    os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
+    all_pages[0].save(out_pdf, "PDF", resolution=150.0, save_all=True, append_images=all_pages[1:])
     return out_pdf
