@@ -250,9 +250,65 @@ def build_section_pages(
     return pages
 
 
+def build_persistence_page():
+    """Build a dedicated Letter-landscape page documenting QSPI flash persistence data & firmware defaults."""
+    W, H = 1650, 1275
+    f_title = _load_font(34, bold=True)
+    f_h2 = _load_font(22, bold=True)
+    f_sub = _load_font(17)
+    f_th = _load_font(16, bold=True)
+    f_td = _load_font(15)
+
+    pg = Image.new("RGB", (W, H), (255, 255, 255))
+    dr = ImageDraw.Draw(pg)
+
+    dr.text((50, 36), "ClearSound DAC — Persistence Data & Firmware Defaults", fill=(20, 30, 50), font=f_title)
+    dr.text(
+        (50, 84),
+        "Storage: QSPI Flash Data Partition  |  Format: 32-byte append-only journal (trim_slot_t, v3, 128 slots / 4 KiB sector)",
+        fill=(70, 80, 95),
+        font=f_sub,
+    )
+    dr.line([(50, 118), (W - 50, 118)], fill=(200, 210, 225), width=2)
+
+    y = 140
+    dr.text((50, y), "Table P1: Persisted Settings (QSPI Flash Journal — csd_trim_store.c)", fill=(20, 30, 50), font=f_h2)
+    y += 36
+    p_headers = ["Field", "Type / Encoding", "SCPI Command", "Valid Range", "Firmware Default", "Notes"]
+    p_widths = [180, 200, 250, 230, 190, 500]
+    p_rows = [
+        ["trim_l_88", "int32 (Q8.8 dB)", "VOLume:TRIM:LEFT", "0.00 to -32.00 dB", "0.00 dB (0)", "Left channel DAC calibration trim"],
+        ["trim_r_88", "int32 (Q8.8 dB)", "VOLume:TRIM:RIGHt", "0.00 to -32.00 dB", "0.00 dB (0)", "Right channel DAC calibration trim"],
+        ["pw_timeout_s", "int32 (seconds)", "AMP:POWer:TIMeout", "-1 (never), 1..86400 s", "300 s (5 min)", "0 is transient only (never journalled)"],
+        ["opt_bits[0]", "uint32 (bit 0, v3+)", "SRC:STATe", "0 (OFF) or 1 (ON)", "0 (OFF)", "8x XMOS SRC + ES9219Q FIR bypass (800MHz only)"],
+        ["magic", "uint32", "— (internal)", "0x43535254 ('TRSC')", "0x43535254", "Prevents confusion with XE/XEF boot blocks"],
+        ["version_len", "uint32", "— (internal)", "v3 << 16 | 3", "0x00030003", "Older v1 records rejected -> defaults adopted"],
+        ["seq", "uint32", "— (internal)", "Monotone 1..2^32-1", "0 (unwritten)", "Newest valid sequence number wins on boot"],
+        ["chk", "uint32", "— (internal)", "Word-sum checksum", "Computed", "Covers words 0..5 + opt_bits (word 7) for v3"],
+    ]
+    y = _draw_table(dr, 50, y, p_headers, p_rows, p_widths, f_th, f_td, row_h=34)
+
+    y += 40
+    dr.text((50, y), "Table P2: Non-Persisted Runtime Settings (Reset to Firmware Default on Every Boot)", fill=(20, 30, 50), font=f_h2)
+    y += 36
+    np_headers = ["Subsystem", "SCPI / USB Control", "Firmware Boot Default", "Behavior"]
+    np_widths = [240, 320, 260, 730]
+    np_rows = [
+        ["FIR / Biquad EQ", "EQ:STATe / EQ:KERnel", "OFF (identity kernel)", "Host reloads custom EQ kernel per session"],
+        ["USB Mixer Gain", "MIX:GAIN:USB", "0.00 dB (32768)", "Unity gain (bit-perfect) until adjusted by host"],
+        ["USB Host Volume / Mute", "UAC2 Master & Speaker", "0.00 dB / Unmuted", "Managed by host OS audio stack on enumeration"],
+        ["Diagnostic Generator", "GENerator:STATe", "OFF", "Never left active across power cycles"],
+        ["I2S Wire Loopback", "DIAG:I2S:LOOPback", "OFF (0)", "Bench qualification aid; disabled at boot"],
+    ]
+    _draw_table(dr, 50, y, np_headers, np_rows, np_widths, f_th, f_td, row_h=34)
+
+    return pg
+
+
 def build_pdf_report(out_pdf, **kwargs):
     """Build a multi-page Letter-landscape PDF for a single clock rate."""
     pages = build_section_pages(**kwargs)
+    pages.append(build_persistence_page())
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
     pages[0].save(out_pdf, "PDF", resolution=150.0, save_all=True, append_images=pages[1:])
     return out_pdf
@@ -263,6 +319,7 @@ def build_combined_pdf_report(out_pdf, sections):
     all_pages = []
     for sec in sections:
         all_pages.extend(build_section_pages(**sec))
+    all_pages.append(build_persistence_page())
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
     all_pages[0].save(out_pdf, "PDF", resolution=150.0, save_all=True, append_images=all_pages[1:])
     return out_pdf
