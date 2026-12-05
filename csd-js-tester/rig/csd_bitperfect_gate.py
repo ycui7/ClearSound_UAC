@@ -455,8 +455,11 @@ def test1_silence(seconds=3.0):
     log("\n" + "=" * 66)
     log("TEST 1  dead silence in -> capture must be all zeros")
     log("=" * 66)
-    log(f"  arm   : {scpi('DEBUG:LOOPback 1')}")
-    log(f"  clear : {scpi('DEBUG:LOOPback:CLEAR')}")
+    # The RAM tap (DEBUG:LOOPback) was retired 2026-11-09 (commit 6b12b98):
+    # the bit-perfect capture is the ADC1 HARDWARE loopback, routed into the
+    # mic stream by the runtime switch (I2S_LOOPBACK_HOOK.md, 2026-12-02).
+    log(f"  arm   : {scpi('DIAG:I2S:LOOPback 1')}")
+    log(f"  state : {scpi('DIAG:I2S:LOOPback?')}")
     r, _gold = stream("silence", seconds)
     L, R = words(r["chunks"])
     frames = int(len(L))
@@ -487,8 +490,11 @@ def test2_noise(minutes, align_search=None):
     log("\n" + "=" * 66)
     log(f"TEST 2  {minutes} min of band-limited noise -> bit-exact + latency")
     log("=" * 66)
-    log(f"  arm   : {scpi('DEBUG:LOOPback 1')}")
-    log(f"  clear : {scpi('DEBUG:LOOPback:CLEAR')}")
+    # The RAM tap (DEBUG:LOOPback) was retired 2026-11-09 (commit 6b12b98):
+    # the bit-perfect capture is the ADC1 HARDWARE loopback, routed into the
+    # mic stream by the runtime switch (I2S_LOOPBACK_HOOK.md, 2026-12-02).
+    log(f"  arm   : {scpi('DIAG:I2S:LOOPback 1')}")
+    log(f"  state : {scpi('DIAG:I2S:LOOPback?')}")
     r, (gL, gR) = stream("noise", minutes * 60.0)
     L, R = words(r["chunks"])
     frames = int(len(L))
@@ -694,11 +700,17 @@ def main():
     def verdict(run, ok):
         return ("PASS" if ok else "FAIL") if run else "SKIP(void)"
     run1, ok1 = (not a.skip_silence), True
-    if run1:
-        ok1, _ = test1_silence()
     run2, ok2 = (not a.skip_noise), True
-    if run2:
-        ok2, _ = test2_noise(a.minutes)
+    try:
+        if run1:
+            ok1, _ = test1_silence()
+        if run2:
+            ok2, _ = test2_noise(a.minutes)
+    finally:
+        # Anything that arms the loopback must disarm on every exit path,
+        # failures included: while armed, the mic stream IS the wire, and that
+        # state survives the process that set it.
+        log(f"  disarm: {scpi('DIAG:I2S:LOOPback 0')}")
     log("\n" + "=" * 66)
     log(f"GATE: TEST1={verdict(run1, ok1)}  TEST2={verdict(run2, ok2)}")
     log("=" * 66)

@@ -193,9 +193,10 @@ def scpi(cmd, card, timeout=15):
 
 def b64read(addrs, card):
     """Register read with a WITNESS: read the trim alongside two registers whose
-    values boot init fixes (0x03=0x40, 0x07=0x00). A codec held in reset answers
-    I2C with zeros, so an all-zero read is either the truth or nobody answering;
-    the neighbours tell them apart."""
+    values boot init fixes (0x03=0x40; 0x07=0xC0 unmuted / 0xC1 muted — the
+    filter-shape/system-mute composition, mute bit ignored by the witness).
+    A codec held in reset answers I2C with zeros, so an all-zero read is
+    either the truth or nobody answering; the neighbours tell them apart."""
     ok, txt, eq = scpi('REGister:READ? "%s"' % base64.b64encode(
         bytes([0x03, 0x07] + list(addrs))).decode(), card)
     if not ok:
@@ -205,8 +206,14 @@ def b64read(addrs, card):
         blob = base64.b64decode(tok + "=" * ((4 - len(tok) % 4) % 4))
     except Exception:
         return None, "unreadable reply %r" % txt
-    if len(blob) < 2 + len(addrs) or list(blob[:2]) != [0x40, 0x00]:
-        return None, "witness regs read %s (expected 40 00) -- read not authoritative" % (
+    # Witness per the firmware code (TEST.md's '40 00' predates the hybrid-FIR
+    # build and TEST.md itself says code wins): 0x03=0x40 is boot-fixed; 0x07
+    # is the filter-shape/system-mute register, boot-composed to
+    # FILTER_SHAPE(6<<5)|BYPASS_OSF(0) with mute in bit0 -> 0xC0 unmuted,
+    # 0xC1 muted. An uninitialized register cache (codec never configured)
+    # reads zeros, which is exactly what this witness must reject.
+    if len(blob) < 2 + len(addrs) or blob[0] != 0x40 or (blob[1] & ~1) != 0xC0:
+        return None, "witness regs read %s (expected 40 C0/C1) -- read not authoritative" % (
             " ".join("%02X" % b for b in blob[:2]))
     return list(blob[2:2 + len(addrs)]), None
 
@@ -525,6 +532,23 @@ def case_05_dfu_twice(dut):
     return TODO, "DFU double-flash not yet implemented in this suite (see TODO.md)"
 
 
+def tap_nonzero(card):
+    """Count of nonzero 24-bit capture words in a 1 s grab on the DAC card.
+
+    With DIAG:I2S:LOOPback armed the mic stream carries the words heading for
+    the I2S bus, so zero here means the ADC1 pin path is dead -- a fixture
+    fact, never a data-path verdict. Capture accepts S32_LE only (S24_3LE is
+    rejected by the driver); the 24-bit value is bits 31..8 and the low 8
+    bits are padding that must not be asserted."""
+    p = subprocess.run(["arecord", "-q", "-D", "hw:%d,0" % card, "-f", "S32_LE",
+                        "-r", "48000", "-c", "2", "-d", "1", "-t", "raw"],
+                       capture_output=True)
+    a = np.frombuffer(p.stdout or b"", dtype="<u4")
+    if a.size == 0:
+        return 0
+    return int((((a >> np.uint32(8)) & np.uint32(0xFFFFFF)) != 0).sum())
+
+
 def run_gate(minutes, tag, card):
     """Run the bit-perfect gate and decide from its VERDICT line.
 
@@ -536,29 +560,34 @@ def run_gate(minutes, tag, card):
     """
     # PREMISE: the tap must actually carry samples. If it is not armed, the
     # capture is legitimately all zeros and the gate scores 0.0000 nonzero on
-    # both channels -- indistinguishable from a perfect stream unless you ask the
-    # tap. On this bench the tap was found enabled with tx_frames=0, the gate's
-    # arm command answered nothing, and the run still looked like a measurement.
-    ok_tap, tap0, eq = scpi("DEBUG:LOOPback?", card, timeout=10)
-    if not ok_tap:
-        return NOTRUN, ("%s: diag transport unresponsive before the run (%s) -- the gate's "
-                        "arm/clear commands will not land, so it can only score zeros" % (
-                            tag, eq or "no reply"))
-    scpi("DEBUG:LOOPback 1", card)
-    scpi("DEBUG:LOOPback:CLEAR", card)
+    # both channels -- indistinguishable from a perfect stream unless you ask
+    # the tap. "Tap" here is the ADC1 HARDWARE loopback (the I2S DAC data line
+    # is reworked to the spare ADC1 input and the mic wire reads that pin); the
+    # runtime switch DIAG:I2S:LOOPback routes the pin words into the mic
+    # stream. The old RAM tap (DEBUG:LOOPback) was retired in commit 6b12b98
+    # (owner directive 2026-11-09) -- do not re-add or arm it. A switch that
+    # does not engage, or a pin path that carries nothing, leaves the gate to
+    # score zeros: NOT-RUN, fixture indicted, firmware not.
+    ok_sw, sw0, eq = scpi("DIAG:I2S:LOOPback?", card, timeout=10)
+    if not ok_sw:
+        return NOTRUN, ("%s: I2S loopback switch unresponsive before the run (%s) -- "
+                        "cannot route the wire tap into the mic stream" % (tag, eq or "no reply"))
+    scpi("DIAG:I2S:LOOPback 1", card)
+    ok_sw2, sw1, _ = scpi("DIAG:I2S:LOOPback?", card, timeout=10)
+    if not ok_sw2 or sw1.strip() != "1":
+        scpi("DIAG:I2S:LOOPback 0", card)
+        return NOTRUN, ("%s: loopback switch did not engage: DIAG:I2S:LOOPback? reads %r"
+                        % (tag, sw1.strip()))
     probe = tone_wav("/tmp/suite_tapprobe.wav", 2.0)
     p = play_bg(card, probe); time.sleep(1.0)
-    ok_tap2, tap1, _ = scpi("DEBUG:LOOPback?", card, timeout=10)
+    nz = tap_nonzero(card)
     stop(p); time.sleep(0.4)
-    tx = -1
-    m = re.search(r"(\d+),(\d+)", (tap1 if ok_tap2 else "") or "")
-    if m:
-        tx = int(m.group(2))
-    if tx <= 0:
-        scpi("DEBUG:LOOPback 0", card)      # never leave the tap armed (see below)
-        return NOTRUN, ("%s: loopback tap delivered %d frames while streaming (state %s) -- "
-                        "bit-perfectness cannot be measured until the tap carries samples; a "
-                        "zero here is NOT evidence about the data path" % (tag, tx, tap1.strip()))
+    if nz <= 0:
+        scpi("DIAG:I2S:LOOPback 0", card)      # never leave the tap armed (see below)
+        return NOTRUN, ("%s: loopback tap delivered no nonzero capture words while streaming "
+                        "(switch reads %r) -- bit-perfectness cannot be measured until the tap "
+                        "carries samples; a zero here is NOT evidence about the data path"
+                        % (tag, sw1.strip()))
     rc, out = sh([PY, os.path.join(RIG, "csd_bitperfect_gate.py"),
                    "--card", str(card),
                   "--minutes", str(minutes)], timeout=3600)
@@ -572,7 +601,11 @@ def run_gate(minutes, tag, card):
     # is identical with the tap verified disarmed at baseline, so the periodic
     # pattern comes from the capture path itself, not from the tap. Disarming is
     # still correct hygiene; it is just not the fix for case 11.
-    scpi("DEBUG:LOOPback 0", card)
+    # DISARM ON EVERY PATH. The armed switch routes the wire words into the mic
+    # stream, so capture stops being the microphone and becomes the I2S bus --
+    # a state no later case should inherit, and device state that survives
+    # into the next run.
+    scpi("DIAG:I2S:LOOPback 0", card)
     lines = [l.strip() for l in out.splitlines() if l.strip()]
     v = [l for l in lines if l.startswith("GATE:")]
     pct = [l for l in lines if "%" in l]
@@ -1159,11 +1192,11 @@ def main():
     if prev_to.lstrip("-").isdigit():
         atexit.register(lambda: scpi("POWER:TIMEout %s" % prev_to, dac))
     time.sleep(2.0)                     # let the force-on state settle
-    # Defensive disarm: the tap is DEVICE state, so a run that died mid-gate
-    # leaves it armed, and every later capture case then measures the tap's
-    # stored word instead of the microphone. Clear it before any baseline is
+    # Defensive disarm: the loopback switch is DEVICE state, so a run that
+    # died mid-gate leaves it armed, and every later capture case then measures
+    # the wire instead of the microphone. Clear it before any baseline is
     # taken, so a suite result never depends on how the previous run ended.
-    scpi("DEBUG:LOOPback 0", dac)
+    scpi("DIAG:I2S:LOOPback 0", dac)
     print("  baseline: host volume full, trims 0 counts, DSP preset 0, tap disarmed")
     set_volume(dac, 192)
     for c in ("VOLume:TRIM:LEFT 0", "VOLume:TRIM:RIGHT 0", "DIAG:DSP:PRESet 0"):
