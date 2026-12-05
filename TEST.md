@@ -119,13 +119,17 @@ refuses to certify a result without them.
   unreliable. The original value is restored at exit through `atexit`. A tone is
   not used as a wake-up. A stream wakes the box as a side effect and would let a
   capture case measure a state the fixture itself caused.
-- **The loopback tap is armed only by a MIDI command.** The only arming path is
-  the SCPI row `DEBUG:LOOPback 1`. The suite disarms it at baseline
-  (`DEBUG:LOOPback 0`), the gate disarms it on every return path, and the suite
-  disarms it again before the first case. An armed tap substitutes its stored
-  word into the RX stream, so every later capture case would otherwise measure
-  the tap instead of the microphone. The tap is device state and survives the
-  process that armed it.
+- **The loopback tap is armed only by a MIDI command.** The RAM tap
+  (`DEBUG:LOOPback`) was retired 2026-11-09 (commit 6b12b98): the bit-perfect
+  capture is the ADC1 **hardware** loopback — the DAC I2S data line is reworked
+  to the spare ADC1 input (pin 32, `XS1_PORT_1F`) and the mic wire reads that
+  pin. The only arming path is the SCPI row `DIAG:I2S:LOOPback 1`
+  (runtime switch, 2026-12-02). The suite disarms at baseline
+  (`DIAG:I2S:LOOPback 0`), the gate disarms on every return path (`finally`),
+  and the suite disarms again before the first case. While armed the mic stream
+  carries the wire words, so every later capture case would otherwise measure
+  the wire instead of the microphone. The switch is device state and survives
+  the process that armed it.
 - **DAC card matcher covers both build shapes.** The release image announces
   `ClearSound DAC (UAC2.0)` and its ALSA card label is `DACUAC20`. The debug
   image announces `XMOS AUDIO XMOS UAC2.0` and its label is `XMOSUAC20`. The
@@ -147,11 +151,13 @@ refuses to certify a result without them.
   bins 20–200, which is 10–100 Hz mains hum and room rumble. It read -16 dBFS,
   higher than the tone, so a working mute tested as "deaf".
 - **Register reads are trusted only with a witness.** `REGister:READ?` always
-  includes registers `0x03` and `0x07` in the same transaction. Boot init fixes
-  them to `0x40` and `0x00`. A codec held in reset answers I2C with zeros, so an
-  all-zero read is either the truth or nobody answering. The witness separates
-  the two. A bad witness makes the read non-authoritative, and the case returns
-  NOT-RUN.
+  includes registers `0x03` and `0x07` in the same transaction. Boot init
+  fixes `0x03` to `0x40`; `0x07` is the filter-shape/system-mute register,
+  composed by the firmware to `0xC0` unmuted / `0xC1` muted (hybrid FIR
+  `6<<5`, built-in OSF; the witness ignores the mute bit). A codec held in
+  reset answers I2C with zeros, so an all-zero read is either the truth or
+  nobody answering. The witness separates the two. A bad witness makes the
+  read non-authoritative, and the case returns NOT-RUN.
 - **A timeout is not proof of an unknown command.** For every case that tests
   whether a header exists, the suite asks `SYSTem:ERRor:NEXT?`. libscpi files
   `-113 undefined header` there. A silent reject and a lost byte look identical
@@ -231,7 +237,8 @@ value, and a restore returns the register to its original value.
 - Scratch registers: `0x11, 0x12, 0x13, 0x14` (the L/R trim registers).
 - Pattern: `0x5A, 0xA5, 0x3C, 0xC3`.
 - Witness: registers `0x03` and `0x07` are read in the same transaction and
-  must return `0x40` and `0x00`.
+  must return `0x40` and `0xC0`/`0xC1` (filter/mute composition, mute bit
+  ignored).
 
 **Pass criterion.**
 - The read-back equals the pattern exactly.
@@ -239,8 +246,8 @@ value, and a restore returns the register to its original value.
   exactly, so the board is left as it was found.
 
 **Premises.**
-- The baseline read is authoritative: the witness pair must read `40 00`. If
-  not, the case is NOT-RUN.
+- The baseline read is authoritative: the witness pair must read `40 C0`
+  (or `40 C1` while muted). If not, the case is NOT-RUN.
 - The write is accepted. A write refused with an error-queue entry is TODO; a
   write with no reply is FAIL.
 
@@ -334,12 +341,13 @@ the DAC transmits is bit-identical to the bytes the host sent, and dead silence
 in produces all zeros out.
 
 **Measures.** The case calls the gate through `run_gate()`:
-1. Read `DEBUG:LOOPback?` before anything. If it does not answer, NOT-RUN: the
-   gate's arm and clear commands cannot land, and the gate can only score
-   zeros.
-2. Arm the tap and clear it. Play a 2 s tone. Read `DEBUG:LOOPback?` again and
-   parse the frame counter (second number). If the counter is not above zero,
-   disarm and return NOT-RUN. A zero here is not evidence about the data path.
+1. Read `DIAG:I2S:LOOPback?` before anything. If it does not answer, NOT-RUN:
+   the switch cannot land and the gate can only score zeros.
+2. Arm the switch (`DIAG:I2S:LOOPback 1`) and verify the read-back is `1`.
+   Play a 2 s tone and grab 1 s of capture on the DAC card (`S32_LE`, 48 kHz).
+   If no nonzero word comes back, disarm and return NOT-RUN. A zero here is
+   not evidence about the data path; it indicts the pin path (the RAM tap's
+   frame counter is gone — sample presence is the liveness probe).
 3. Run `rig/csd_bitperfect_gate.py --minutes N` (2.0, or 0.5 with `--quick`).
 4. Disarm the tap on every path.
 5. Decide from the `GATE:` line, never from the exit code.
