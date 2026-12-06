@@ -94,7 +94,10 @@ unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
     t0_wr_loc++;
     t0_wr_pub = t0_wr_loc;
 
-    if (t0_ord_loc != t0_done[0] && t0_ord_loc != t0_done[1]) {
+    /* Keep 4 frames of pipeline slack so USB microframe bursts on tile[0]
+     * (3 HP cores) cannot underrun the normal-priority EQ workers at 384 kHz. */
+    if ((t0_wr_loc - t0_ord_loc) > 4u &&
+        t0_ord_loc != t0_done[0] && t0_ord_loc != t0_done[1]) {
         unsigned rslot = t0_ord_loc & CSD_T0_RING_MASK;
         unsigned ol = (unsigned)t0_rout[rslot][0];
         csd_eq_t0_stage_r = (unsigned)t0_rout[rslot][1];

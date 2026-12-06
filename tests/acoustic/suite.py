@@ -14,6 +14,8 @@ def test_case(scpi, dac_dev, mic_dev, fs, src_on, eq_on, taps, plot_path=None):
     if not eq_on:
         scpi.send("EQ:KERnel:DEFault")
     bounce_rate(dac_dev, fs)
+    # -6 dB gain proof when EQ is ON (h[0] = 0.5 in Q30)
+    err = upload_fir(scpi, taps, 0, gain_q30=0x20000000) if eq_on else '0,"No error"'
 
     tx = make_sine_stereo(fs, dur_s=2.4, freq_hz=1000.0, amp=0.707)
     with tempfile.NamedTemporaryFile(suffix=".raw", delete=False) as f:
@@ -27,9 +29,6 @@ def test_case(scpi, dac_dev, mic_dev, fs, src_on, eq_on, taps, plot_path=None):
             stderr=subprocess.DEVNULL,
         )
         time.sleep(0.30)
-        # -6 dB gain proof when EQ is ON (h[0] = 0.5 in Q30)
-        err = upload_fir(scpi, taps, 0, gain_q30=0x20000000) if eq_on else '0,"No error"'
-        time.sleep(0.25)
         subprocess.run(
             ["arecord", "-D", mic_dev, "-f", "S16_LE", "-c", "1", "-r", "48000", "-d", "1", wav_path],
             stdout=subprocess.DEVNULL,

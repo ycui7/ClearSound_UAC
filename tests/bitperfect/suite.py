@@ -15,6 +15,7 @@ def test_native(scpi, alsa_dev, fs, src_on, eq_on, taps=192, delay=95, gain_q30=
     if not eq_on:
         scpi.send("EQ:KERnel:DEFault")
     bounce_rate(alsa_dev, fs)
+    err = upload_fir(scpi, taps, delay, gain_q30=gain_q30) if eq_on else '0,"No error"'
 
     n = fs * 2
     tx_l = make_zero_mean_prbs(n, seed=12345)
@@ -31,8 +32,6 @@ def test_native(scpi, alsa_dev, fs, src_on, eq_on, taps=192, delay=95, gain_q30=
             stderr=subprocess.DEVNULL,
         )
         time.sleep(0.25)
-        err = upload_fir(scpi, taps, delay, gain_q30=gain_q30) if eq_on else '0,"No error"'
-        time.sleep(0.15)
         subprocess.run(
             ["arecord", "-D", alsa_dev, "-f", "S32_LE", "-c", "2", "-r", str(fs), "-t", "raw", "-d", "1", rx_path],
             stdout=subprocess.DEVNULL,
