@@ -140,9 +140,11 @@ static int v2_eq_set(scpi_t *c)
         SCPI_ErrorPush(c, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
+    extern void csd_diag_eq_set_en(unsigned en);
     csd_dsp_set_eq_en(on);
     csd_dsp_set_preset(on ? 2u : 0u);
     if (!on) csd_dsp_bq_coef_restore();
+    csd_diag_eq_set_en(on);
     return SCPI_RES_OK;
 }
 

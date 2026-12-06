@@ -929,6 +929,52 @@ static volatile unsigned s_pc;
 static volatile unsigned s_in_pc;
 static volatile unsigned s_feedin_pub;   /* feed-IN echo publishes (11.11.29) */
 
+/* Fork-join R-channel SRC worker state (tile[1] L/R parallel SRC). */
+static int32_t src_scratch_r[CSD_SRC_MAX_TD_BLOCK_LENGTH] __attribute__((aligned(8)));
+static volatile unsigned s_r_kick = 0u;
+static volatile unsigned s_r_done = 0u;
+static volatile unsigned s_r_base = 0u;
+static volatile unsigned s_r_shift = 0u;
+static volatile unsigned s_r_R = 0u;
+static const csd_src_bank_t * volatile s_r_bank = 0;
+
+static void csd_src_kick_r(unsigned base, unsigned shift, unsigned R, const csd_src_bank_t *bank)
+{
+    s_r_base = base;
+    s_r_shift = shift;
+    s_r_R = R;
+    s_r_bank = bank;
+    s_r_kick++;
+}
+
+static void csd_src_join_r(void)
+{
+    while (s_r_done != s_r_kick) { }
+}
+
+unsigned csd_src_worker_r_step(void)
+{
+    unsigned k = s_r_kick;
+    if (s_r_done == k) return 0u;
+    const unsigned base = s_r_base;
+    const unsigned shift = s_r_shift;
+    const unsigned R = s_r_R;
+    const csd_src_bank_t *bank = s_r_bank;
+    int32_t *q = src_qp[1];
+    for (unsigned p = 0u; p < R; p++) {
+        fd_block_fir_add_data(src_in[1], &src_data[p][1]);
+        fd_block_fir_compute(src_scratch_r, &src_data[p][1], &src_filter[p]);
+        const int32_t *v = &src_scratch_r[bank->phases[p].frame_overlap];
+        for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
+            q[(base + ((j << shift) + p)) & src_ring_mask] = v[j];
+            const unsigned r = (s_xt_out_blk + ((j << shift) + p)) & (CSD_XT_ROWS - 1u);
+            s_xt_out[r][1] = v[j];
+        }
+    }
+    s_r_done = k;
+    return 1u;
+}
+
 void csd_src_feed(int l, int r)
 {
     if (g_csd_probe_mask & 16u) {  /* REVERT(dp201): feed body stage witness, bit4-gated per dp202 lean-gate */
@@ -1160,7 +1206,8 @@ void csd_src_feed(int l, int r)
             return;
         }
     }
-    for (unsigned c = 0u; c < 2u; c++) {
+    csd_src_kick_r(base, shift, R, bank);
+    for (unsigned c = 0u; c < 1u; c++) {
         int32_t *q = src_qp[c];
         for (unsigned p = 0u; p < R; p++) {
             s_pc = (p << 1) | c;
@@ -1254,6 +1301,7 @@ void csd_src_feed(int l, int r)
         }
         if (c == 0u) s_probe_c0pop = s_pop_clock;  /* stagger witness */
     }
+    csd_src_join_r();
     /* Session 14: SINGLE end-of-block commit. dp195 occ honesty still
      * governs -- occ advances by the extent WRITTEN this block (the far
      * region [base, base+fill)), never the ring allocation. The commit was

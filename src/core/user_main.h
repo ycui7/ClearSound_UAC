@@ -51,7 +51,10 @@ extern unsafe chanend uc_audiohw_diag;
  * the par() entry below is what allocates the logical core, which is why that
  * entry is deleted too. */
 #define USER_MAIN_FUNCTION_DECLARATIONS     extern void process_xscope(chanend);\
-                                            extern void csd_dsp_eq_task(void);
+                                            extern void csd_dsp_eq_task(void);\
+                                            extern void csd_src_r_task(void);\
+                                            extern void csd_eq_t0_task_l(void);\
+                                            extern void csd_eq_t0_task_r(void);
 
                                             // on tile[0]: in buffered port:1 p_butt_up    = PORT_BUTTON_UP; \
                                             // on tile[0]: in buffered port:1 p_butt_down  = PORT_BUTTON_DOWN; 
@@ -78,8 +81,15 @@ extern unsafe chanend uc_audiohw_diag;
  * re-pointed to the shifted slot below or it silently binds the wrong end.
  * Acceptance: xobjdump --resources tile[0] chanend bound drops by 4 (one
  * dead pair + the volume pair) and SCPI REG?/VOLume:TRIM? still answer. */
+#ifdef XSCOPE
+#define CSD_XSCOPE_DECL                     chan xscope_data_in;
+#define CSD_XSCOPE_HOST_ENTRY               xscope_host_data(xscope_data_in);
+#else
+#define CSD_XSCOPE_DECL
+#define CSD_XSCOPE_HOST_ENTRY
+#endif
 #define USER_MAIN_DECLARATIONS              chan c_audiohw[3]; \
-                                            chan xscope_data_in;
+                                            CSD_XSCOPE_DECL
 
 // xscope_host_data(xscope_data_in); must be place before the first par statement. otherwise all sorts of build error. 
 /* xscope threads DISABLED for the tile-budget experiment (2026-11-04), kept
@@ -142,9 +152,11 @@ extern unsafe chanend uc_audiohw_pw;
  * block in csd_dsp.xc. REVERT: delete this macro and its use in
  * USER_MAIN_CORES below. */
 #ifdef PCM_DSP_EN
-#define CSD_EQ_TILE1_ENTRY                  csd_dsp_eq_task();
+#define CSD_EQ_TILE1_ENTRY                  csd_dsp_eq_task(); csd_src_r_task();
+#define CSD_EQ_TILE0_ENTRY                  csd_eq_t0_task_l(); csd_eq_t0_task_r();
 #else
 #define CSD_EQ_TILE1_ENTRY
+#define CSD_EQ_TILE0_ENTRY
 #endif
 /* Inline A/B arm (CSD_DSP_INLINE_EQ): the task is not spawned -- the EQ runs
  * in the frame hook (collapsed-rate control arm). Spawning it anyway would
@@ -155,7 +167,7 @@ extern unsafe chanend uc_audiohw_pw;
 #define CSD_EQ_TILE1_ENTRY
 #endif
 
-#define USER_MAIN_CORES     xscope_host_data(xscope_data_in); \
+#define USER_MAIN_CORES     CSD_XSCOPE_HOST_ENTRY \
                             on tile[1]: {\
                                             par\
                                             {\
@@ -181,6 +193,7 @@ extern unsafe chanend uc_audiohw_pw;
                                                  * tile[0] chanend that no message
                                                  * ever used. */\
                                                 AudioHwRemote(c_audiohw);\
+                                                CSD_EQ_TILE0_ENTRY\
                                                 /* process_xscope(xscope_data_in); */ \
                                             }\
                                         }

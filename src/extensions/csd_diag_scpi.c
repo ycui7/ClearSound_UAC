@@ -1050,7 +1050,8 @@ static SCPI_FPTR_CMD scpi_result_t coef_max_q(scpi_t *context)
     return SCPI_RES_OK;
 }
 
-static void def_post(void *a) { (void)a; csd_dsp_bq_coef_restore(); }
+extern void csd_diag_eq_restore(void);
+static void def_post(void *a) { (void)a; csd_dsp_bq_coef_restore(); csd_diag_eq_restore(); }
 
 /* ---- DEBUG:DSP:CLEAR -- witness window control (2026-11-10) --------------
  * The per-frame tick witnesses are MAXES since boot, so a per-configuration

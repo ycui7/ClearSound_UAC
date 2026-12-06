@@ -11,6 +11,7 @@ extern "C" {
 
 #include "es9219q.h"
 #include "clearsounddac_board.h"
+#include "csd_eq_t0.h"
 #include "csd_version.h"
 #include "csd_identity.h"     /* AUDIOHW_CMD_IDENTITY server: identity accessors */
 #include "button_debounce.h"
@@ -1115,6 +1116,34 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                      * bench silence. */
                     c[i] :> s_hwcfg_samfreq;
                     c[i] :> s_osf_force_landed;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_CHUNK)
+                {
+                    unsigned taps = 0u, off = 0u, cnt = 0u;
+                    c[i] :> taps;
+                    c[i] :> off;
+                    c[i] :> cnt;
+                    for (unsigned k = 0u; k < cnt; k++) {
+                        int w = 0;
+                        c[i] :> w;
+                        csd_eq_t0_coef_write(off + k, w);
+                    }
+                    if (off + cnt >= taps) {
+                        csd_eq_t0_coef_commit(taps);
+                    }
+                    c[i] <: 1u;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_RESTORE)
+                {
+                    csd_eq_t0_coef_restore();
+                    c[i] <: 1u;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_SET_EN)
+                {
+                    unsigned en = 0u;
+                    c[i] :> en;
+                    csd_eq_t0_set_en(en);
+                    c[i] <: 1u;
                 }
                 else if (cmd == AUDIOHW_CMD_UPS_SET)
                 {

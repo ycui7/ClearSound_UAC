@@ -457,3 +457,46 @@ void csd_diag_xtalk_set(unsigned what, int v0, int v1)
         uc_audiohw_diag <: (unsigned) v1;
     }
 }
+
+extern int32_t csd_dsp_bq_coef_read(unsigned idx);
+
+void csd_diag_eq_publish(unsigned taps)
+{
+    unsigned off = 0u;
+    while (off < taps) {
+        unsigned cnt = taps - off;
+        if (cnt > 64u) cnt = 64u;
+        unsigned ack = 0u;
+        unsafe {
+            uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_CHUNK;
+            uc_audiohw_diag <: taps;
+            uc_audiohw_diag <: off;
+            uc_audiohw_diag <: cnt;
+            for (unsigned k = 0u; k < cnt; k++) {
+                int w = csd_dsp_bq_coef_read(off + k);
+                uc_audiohw_diag <: w;
+            }
+            uc_audiohw_diag :> ack;
+        }
+        off += cnt;
+    }
+}
+
+void csd_diag_eq_restore(void)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_RESTORE;
+        uc_audiohw_diag :> ack;
+    }
+}
+
+void csd_diag_eq_set_en(unsigned en)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_SET_EN;
+        uc_audiohw_diag <: en;
+        uc_audiohw_diag :> ack;
+    }
+}

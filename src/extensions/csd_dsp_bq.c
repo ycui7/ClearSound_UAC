@@ -280,6 +280,8 @@ static const int32_t *coef_default_for(unsigned rate_idx)
 /* Publish one complete kernel container (validated by the caller at the
  * aperture: id known, taps == target capacity, width/q match the
  * descriptor). One call = one publication = one adoption by the EQ task. */
+extern void csd_diag_eq_publish(unsigned taps);
+
 void csd_dsp_kernel_publish(unsigned id, unsigned taps, const int32_t *coef)
 {
     const unsigned rt = csd_eq_cfg_idx_get();
@@ -290,6 +292,7 @@ void csd_dsp_kernel_publish(unsigned id, unsigned taps, const int32_t *coef)
     k_rate = rt;
     k_en = 1u;
     k_seq++;                                   /* payload first, seq last */
+    csd_diag_eq_publish(pw);
 }
 
 void csd_dsp_bq_coef_restore(void)

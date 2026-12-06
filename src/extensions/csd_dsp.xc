@@ -1316,14 +1316,7 @@ void csd_dsp_eq_task(void)
         unsigned s[2];
         s[0] = (unsigned)csd_eq_take_l();
         s[1] = (unsigned)csd_eq_take_r();
-        if (CSD_ENGINE_READY()) { CSD_ENGINE_FRAME(s); }
-        /* REVERT(csd-armed-passthrough 2026-11-28): guard added. WHY: the
-         * armed band-off path enqueues frames for the FEED while the engine
-         * is CLEARED (preset 0 runs CSD_ENGINE_CLEAR, which sets fd_rate=-1),
-         * and csd_dsp_fd_frame indexes csd_dsp_fd_rates[fd_rate] -- an
-         * out-of-range read that would emit garbage. READY==0 now means
-         * pass-through: the pair reaches csd_src_feed unchanged, which is
-         * exactly what a band-OFF stream must do. REVERT: drop the if. */
+        /* EQ now runs on tile[0] (csd_eq_t0_task); tile[1] DSP core is 100% dedicated to SRC. */
         csd_eq_take_commit(s[0], s[1]);
 #ifdef CSD_EQ_DIAG_WITNESS
         eqt :> e1;
@@ -1336,6 +1329,21 @@ void csd_dsp_eq_task(void)
         s_feedcalls_task++;
         csd_src_feed((int)s[0], (int)s[1]);
 #endif
+    }
+}
+
+extern unsigned csd_src_worker_r_step(void);
+
+void csd_src_r_task(void)
+{
+    thread_speed();
+    timer t;
+    unsigned deadline = 0u;
+    while (1) {
+        if (!csd_src_worker_r_step()) {
+            t :> deadline;
+            select { case t when timerafter(deadline + 50u) :> void: break; }
+        }
     }
 }
 #endif /* !CSD_DSP_INLINE_EQ */

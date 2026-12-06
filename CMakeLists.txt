@@ -16,16 +16,17 @@ set(SW_USB_AUDIO_FLAGS ${EXTRA_BUILD_FLAGS} -fcomment-asm
 											-report
                                             -lquadflash
                                             -g
-                                            -fxscope
                                             -DUSB_TILE=tile[0]
+                                            -DXUD_PRIORITY_HIGH=1
                                             -DADAT_TX_USE_SHARED_BUFF=1
                                             -DXUA_QUAD_SPI_FLASH=1
-                                            -DXSCOPE
                                             -DUAC_FORCE_FEEDBACK=1
-											-DDEBUG_PRINT_ENABLE=1
                                             -DDSD_CHANS_DAC=2
                                             -DNATIVE_DSD=1
                                             -DSCPI_USER_CONFIG=1)
+if(NOT "${EXTRA_BUILD_FLAGS}" MATCHES "SPECIALTYCIRCUITS_RELEASE")
+    list(APPEND SW_USB_AUDIO_FLAGS -fxscope -DXSCOPE -DDEBUG_PRINT_ENABLE=1)
+endif()
 file(READ "${CMAKE_CURRENT_LIST_DIR}/src/${APP_HW_TARGET}" _XN_CONTENT)
 if(_XN_CONTENT MATCHES "<Node[^>]*SystemFrequency=\"600MHz\"")
     message(STATUS "ClearSoundDac clock: 600MHz (CSD_CLOCK_600MHZ=1, MAX_FREQ=192000, SRC disabled)")

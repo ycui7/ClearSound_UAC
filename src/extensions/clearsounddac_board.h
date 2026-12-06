@@ -104,7 +104,10 @@ typedef enum
     AUDIOHW_CMD_MUTE_SET_DIAG,
     AUDIOHW_CMD_VOL_SET_DIAG,
     AUDIOHW_CMD_THD_SET,
-    AUDIOHW_CMD_XTALK_SET
+    AUDIOHW_CMD_XTALK_SET,
+    AUDIOHW_CMD_EQ_CHUNK,
+    AUDIOHW_CMD_EQ_RESTORE,
+    AUDIOHW_CMD_EQ_SET_EN
 } audioHwCmd_t;
 
 /** Starts an I2C master server task. Must be started *before* the tile[1] csd_AudioHwInit calls. 
