@@ -31,8 +31,8 @@
 
 #define CSD_KSTORE __attribute__((section(".dp.bss.large"), aligned(8)))
 
-/* Host-composed kernel (diagnostic-thread writes, task double-reads). */
+/* Host-composed kernel (diagnostic-thread writes, SCPI readback shadow). */
 CSD_KSTORE volatile int32_t  csd_k_word[CSD_KERNEL_MAX_TAPS];
-/* Task-owned staging copy of the adopted kernel + FIR history. */
-CSD_KSTORE int32_t  csd_k_live[CSD_KERNEL_MAX_TAPS];
-CSD_KSTORE int32_t  csd_fir_hist[2][CSD_KERNEL_MAX_TAPS];
+/* Unused on tile[1] now that EQ runs on tile[0]; kept minimal for linkage. */
+CSD_KSTORE int32_t  csd_k_live[1];
+CSD_KSTORE int32_t  csd_fir_hist[2][1];

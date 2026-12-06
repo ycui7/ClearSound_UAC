@@ -193,6 +193,9 @@ unsigned csd_dsp_kernel_taps_legal(unsigned id, unsigned tp) { return kernel_tap
 
 void csd_dsp_bq_config(int rate_idx)
 {
+    (void)rate_idx;
+    bq_ready = 0;
+    return;
     bq_ready = 0;
 #ifdef CSD_EQ_DIAG_WITNESS
     g_csd_bq_cfg_calls++;

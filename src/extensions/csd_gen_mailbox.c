@@ -791,3 +791,50 @@ void csd_mb_note_host_nonzero(unsigned ch, int s, unsigned f)   { (void)ch; (voi
 void csd_mb_note_dac_sample(unsigned ch, unsigned node, int s)  { (void)ch; (void)node; (void)s; }
 void csd_mb_note_dopvote(unsigned m, unsigned l, unsigned rr)   { (void)m; (void)l; (void)rr; }
 #endif /* !CSD_DBG_OFF -- bench instrumentation region */
+
+/* ---- Dedicated tile[1] FGEN SPSC ring ----------------------------------
+ * Producer: csd_fgen_task() (own logical core on tile[1]).
+ * Consumer: csd_gen_mix_begin() (mixer1 on tile[1]).
+ * 128 stereo frames = 1024 bytes. Single-writer per index (s_fgen_wr by
+ * producer, s_fgen_rd by consumer); power-of-two wraparound. */
+#define CSD_FGEN_RING_LEN  128u
+#define CSD_FGEN_RING_MASK (CSD_FGEN_RING_LEN - 1u)
+
+static int               s_fgen_l[CSD_FGEN_RING_LEN];
+static int               s_fgen_r[CSD_FGEN_RING_LEN];
+static volatile unsigned s_fgen_wr     = 0u;
+static volatile unsigned s_fgen_rd     = 0u;
+static volatile unsigned s_fgen_active = 0u;
+
+void csd_fgen_ring_set_active(unsigned active)
+{
+    s_fgen_active = active ? 1u : 0u;
+}
+
+unsigned csd_fgen_ring_is_active(void)
+{
+    return s_fgen_active;
+}
+
+unsigned csd_fgen_ring_count(void)
+{
+    return s_fgen_wr - s_fgen_rd;
+}
+
+void csd_fgen_ring_push(int l, int r)
+{
+    unsigned w = s_fgen_wr;
+    s_fgen_l[w & CSD_FGEN_RING_MASK] = l;
+    s_fgen_r[w & CSD_FGEN_RING_MASK] = r;
+    s_fgen_wr = w + 1u;
+}
+
+int csd_fgen_ring_pop(int *l, int *r)
+{
+    unsigned rd = s_fgen_rd;
+    if (s_fgen_wr == rd) return 0;
+    *l = s_fgen_l[rd & CSD_FGEN_RING_MASK];
+    *r = s_fgen_r[rd & CSD_FGEN_RING_MASK];
+    s_fgen_rd = rd + 1u;
+    return 1;
+}

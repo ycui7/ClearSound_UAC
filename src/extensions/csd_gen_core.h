@@ -89,7 +89,10 @@ typedef enum {
      * descriptor's f_a carries a 1 Hz PLACEHOLDER so the shared Nyquist/
      * floor validators (csd_gen_apply_fs, csd_gen_check_freq) apply to every
      * mode without a mode-specific branch; it is never read in this case. */
-    CSD_GEN_DC = 6
+    CSD_GEN_DC = 6,
+    CSD_GEN_RAMP = 7,
+    CSD_GEN_PULSE = 8,
+    CSD_GEN_USER = 9
 } csd_gen_mode_t;
 
 typedef enum {
@@ -131,6 +134,34 @@ typedef struct {
      * running, so dividing four frequencies per frame would be four software
      * divides (XS3 has no hardware divider) to recompute a constant. */
     uint64_t mt_step[CSD_GEN_MAX_TONES];
+    uint64_t base_step;         /* precomputed pstep(f_a, fs) for zero-div CW */
+
+    /* 33220A Phase 1 extended parameters. */
+    int32_t  offset;            /* Q31 signed DC offset */
+    unsigned duty_permille;     /* 1..999 (500 = 50.0%) */
+    unsigned sym_permille;      /* 0..1000 (500 = 50.0% triangle) */
+    unsigned polarity;          /* 0 = normal, 1 = inverted */
+    uint32_t phase_off;         /* 32-bit phase offset */
+
+    /* 33220A Phase 2: Burst & software trigger (*TRG) state. */
+    unsigned burst_en;          /* 1 = burst mode active */
+    unsigned burst_ncycles;     /* cycles per burst (>= 1) */
+    unsigned burst_per_frames;  /* internal burst period in frames */
+    unsigned trig_bus;          /* 0 = IMMediate, 1 = BUS (*TRG) */
+    unsigned burst_active;      /* 1 = currently emitting burst/sweep */
+    unsigned burst_cyc_rem;     /* remaining cycles in active burst */
+    unsigned burst_per_cnt;     /* frame counter toward next IMM burst */
+    uint32_t burst_prev_ph;     /* previous phase[0] for wrap detection */
+
+    /* 33220A Phase 3: Internal modulation (AM/FM/PM/FSK/PWM). */
+    unsigned mod_type;          /* 0=OFF, 1=AM, 2=FM, 3=PM, 4=FSK, 5=PWM */
+    uint32_t mod_freq_q8;       /* modulating frequency in Q8 Hz */
+    uint32_t mod_param;         /* AM: depth Q31; FM/FSK: dev/hop Q8 Hz; PM: u32 rad; PWM: permille */
+    uint32_t mod_ph;
+    uint64_t mod_pfrac;
+
+    /* 33220A Phase 4: DATA VOLATILE arbitrary waveform length. */
+    unsigned       arb_len;
 } csd_gen_t;
 
 /* ------------------------------------------------------------ fixed-point */
@@ -392,6 +423,7 @@ static int csd_gen_apply_fs(csd_gen_t *g)
     /* Multitone steps: frequencies never change while running, so dividing
      * them once here keeps the per-frame path free of software divides (XS3
      * has no hardware divider). */
+    g->base_step = csd_gen_pstep(g->f_a, g->fs);
     for (unsigned i = 0; i < CSD_GEN_MAX_TONES; i++) {
         g->mt_step[i] = g->mt_f[i] ? csd_gen_pstep(g->mt_f[i], g->fs) : 0ull;
         if (g->mt_f[i] && (g->mt_f[i] < CSD_GEN_HZ_ONE || g->mt_f[i] > fmax))
@@ -443,7 +475,7 @@ static int csd_gen_wave(csd_gen_t *g, unsigned fs, unsigned mode,
     if (why) *why = 1;
     if (fs == 0u) return -1;
     if (why) *why = 2;
-    if (mode > CSD_GEN_DC) return -1;
+    if (mode > CSD_GEN_USER) return -1;
     if (why) *why = 3;
     if (mode == CSD_GEN_SWEEP && domain > CSD_GEN_LOG) return -1;
     if (why) *why = 4;
@@ -527,16 +559,127 @@ static void csd_gen_sample(csd_gen_t *g, int32_t samp[2])
 {
     int64_t y;
 
+    /* Phase 2: Burst / BUS-triggered single-shot gating. */
+    if (g->burst_en) {
+        if (!g->trig_bus) {
+            if (g->burst_per_cnt == 0u) {
+                g->burst_active  = 1u;
+                g->burst_cyc_rem = g->burst_ncycles ? g->burst_ncycles : 1u;
+                g->phase[0] = 0u; g->pfrac[0] = 0ull;
+                g->burst_prev_ph = 0u;
+            }
+            g->burst_per_cnt++;
+            if (g->burst_per_frames && g->burst_per_cnt >= g->burst_per_frames)
+                g->burst_per_cnt = 0u;
+        }
+        if (!g->burst_active) {
+            samp[0] = g->offset; samp[1] = g->offset;
+            g->n++;
+            return;
+        }
+    } else if (g->mode == CSD_GEN_SWEEP && g->trig_bus) {
+        if (!g->burst_active) {
+            samp[0] = g->offset; samp[1] = g->offset;
+            g->n++;
+            return;
+        }
+        if (g->period_frames && g->n >= g->period_frames) {
+            g->burst_active = 0u;
+            samp[0] = g->offset; samp[1] = g->offset;
+            return;
+        }
+    }
+
+    /* Phase 3: Advance internal modulator oscillator if active. */
+    int32_t mod_val = 0; /* Q31 sine [-1, +1) */
+    uint32_t mod_ph_now = 0u;
+    if (g->mod_type) {
+        uint64_t mstep = csd_gen_pstep(g->mod_freq_q8 ? g->mod_freq_q8 : CSD_GEN_HZ_ONE, g->fs);
+        g->mod_pfrac += mstep & 0xFFull;
+        uint32_t minc = (uint32_t)(mstep >> 8) + (uint32_t)(g->mod_pfrac >> 8);
+        g->mod_pfrac &= 0xFFull;
+        g->mod_ph    += minc;
+        mod_ph_now    = g->mod_ph;
+        mod_val       = csd_gen_sine(mod_ph_now);
+    }
+
     switch (g->mode) {
     case CSD_GEN_SINE:
     case CSD_GEN_SWEEP: {
+        uint64_t step;
+        if (g->mode == CSD_GEN_SINE && g->mod_type != 2u && g->mod_type != 4u) {
+            step = g->base_step;
+        } else {
+            uint32_t fq = csd_gen_frequency(g, g->n);
+            if (g->mod_type == 2u) { /* FM */
+                int64_t df = ((int64_t)mod_val * (int64_t)g->mod_param) >> 31;
+                int64_t f2 = (int64_t)fq + df;
+                if (f2 < CSD_GEN_HZ_ONE) f2 = CSD_GEN_HZ_ONE;
+                fq = (uint32_t)f2;
+            } else if (g->mod_type == 4u) { /* FSK */
+                fq = (mod_ph_now < 0x80000000u) ? fq : g->mod_param;
+            }
+            step = csd_gen_pstep(fq, g->fs);
+        }
+        csd_gen_advance(g, 0, step);
+        uint32_t ph = g->phase[0] + g->phase_off;
+        if (g->mod_type == 3u) { /* PM */
+            ph += (uint32_t)(((int64_t)mod_val * (int64_t)g->mod_param) >> 31);
+        }
+        y = ((int64_t)csd_gen_sine(ph) * (int64_t)g->amp) >> 31;
+        break;
+    }
+
+    case CSD_GEN_RAMP: {
         uint32_t fq = csd_gen_frequency(g, g->n);
         csd_gen_advance(g, 0, csd_gen_pstep(fq, g->fs));
-        y = ((int64_t)csd_gen_sine(g->phase[0]) * (int64_t)g->amp) >> 31;
+        uint32_t ph = g->phase[0] + g->phase_off;
+        unsigned sym = g->sym_permille;
+        if (sym > 1000u) sym = 500u;
+        uint32_t split = (uint32_t)(((uint64_t)sym << 32) / 1000ull);
+        int64_t norm; /* -2^31 .. +2^31-1 */
+        if (sym == 0u) {
+            /* Pure falling sawtooth */
+            norm = 2147483647ll - (int64_t)ph;
+        } else if (sym >= 1000u) {
+            /* Pure rising sawtooth */
+            norm = (int64_t)ph - 2147483648ll;
+        } else if (ph < split) {
+            /* Rising segment: -1 -> +1 over [0, split) */
+            norm = -2147483648ll + (int64_t)(((uint64_t)ph << 32) / (uint64_t)split);
+        } else {
+            /* Falling segment: +1 -> -1 over [split, 2^32) */
+            uint32_t rem = 0xFFFFFFFFu - split + 1u;
+            norm = 2147483647ll - (int64_t)(((uint64_t)(ph - split) << 32) / (uint64_t)(rem ? rem : 1u));
+        }
+        y = (norm * (int64_t)g->amp) >> 31;
+        break;
+    }
+
+    case CSD_GEN_PULSE: {
+        uint32_t fq = csd_gen_frequency(g, g->n);
+        csd_gen_advance(g, 0, csd_gen_pstep(fq, g->fs));
+        uint32_t ph = g->phase[0] + g->phase_off;
+        int duty = (int)g->duty_permille;
+        if (g->mod_type == 5u) { /* PWM */
+            duty += (int)(((int64_t)mod_val * (int64_t)g->mod_param) >> 31);
+        }
+        if (duty < 1) duty = 1;
+        if (duty > 999) duty = 999;
+        uint32_t thresh = (uint32_t)(((uint64_t)(unsigned)duty << 32) / 1000ull);
+        y = (ph < thresh) ? (int64_t)g->amp : -(int64_t)g->amp;
         break;
     }
 
     case CSD_GEN_SQUARE: {
+        if (g->duty_permille != 0u && g->duty_permille != 500u) {
+            uint32_t fq = csd_gen_frequency(g, g->n);
+            csd_gen_advance(g, 0, csd_gen_pstep(fq, g->fs));
+            uint32_t ph = g->phase[0] + g->phase_off;
+            uint32_t thresh = (uint32_t)(((uint64_t)g->duty_permille << 32) / 1000ull);
+            y = (ph < thresh) ? (int64_t)g->amp : -(int64_t)g->amp;
+            break;
+        }
         uint32_t f1 = csd_gen_frequency(g, g->n);
         uint32_t nyq_q8 = ((uint32_t)g->fs >> 1) << CSD_GEN_HZ_SHIFT;
         /* ONE divide for all 32 oscillators. step((2k+1)*f) == (2k+1)*step(f)
@@ -591,13 +734,22 @@ static void csd_gen_sample(csd_gen_t *g, int32_t samp[2])
     }
 
     case CSD_GEN_DC:
-        /* Constant: amp IS the sample value (validated <= 2^31-1 at arm,
-         * so no saturation path is reachable; sat64 below keeps the
-         * contract uniform anyway). Phase slots and n are deliberately
-         * untouched by any oscillator; n still advances so a period_ms
-         * burst behaves like every other mode (the caller's window). */
         y = (int64_t)(uint32_t)g->amp;
         break;
+
+    case CSD_GEN_USER: {
+        uint32_t fq = csd_gen_frequency(g, g->n);
+        csd_gen_advance(g, 0, csd_gen_pstep(fq, g->fs));
+        if (g->arb_len > 0u) {
+            uint32_t ph = g->phase[0] + g->phase_off;
+            unsigned idx = (unsigned)(((uint64_t)ph * (uint64_t)g->arb_len) >> 32);
+            if (idx >= g->arb_len) idx = g->arb_len - 1u;
+            y = ((int64_t)csd_gen_arb_read(idx) * (int64_t)g->amp) >> 31;
+        } else {
+            y = 0;
+        }
+        break;
+    }
 
     case CSD_GEN_OFF:
     default:
@@ -607,6 +759,24 @@ static void csd_gen_sample(csd_gen_t *g, int32_t samp[2])
     }
 
     g->n++;                       /* the frame index IS the time argument */
+    if (g->mode == CSD_GEN_SWEEP && !g->trig_bus && g->period_frames && g->n >= g->period_frames) {
+        g->n = 0ull;
+    }
+    if (g->mod_type == 1u) { /* AM: y *= (1 - d/2) + (d/2)*m */
+        int64_t half_d = (int64_t)(g->mod_param >> 1);
+        int64_t env = (2147483647ll - half_d) + ((half_d * (int64_t)mod_val) >> 31);
+        y = (y * env) >> 31;
+    }
+    if (g->burst_en && g->burst_active) {
+        uint32_t cur_ph = g->phase[0];
+        if (cur_ph < g->burst_prev_ph) {
+            if (g->burst_cyc_rem > 0u) g->burst_cyc_rem--;
+            if (g->burst_cyc_rem == 0u) g->burst_active = 0u;
+        }
+        g->burst_prev_ph = cur_ph;
+    }
+    if (g->polarity) y = -y;
+    y += (int64_t)g->offset;
     int32_t v = csd_gen_sat64(y);
     samp[0] = v;
     samp[1] = v;                   /* both channels identical: a per-channel

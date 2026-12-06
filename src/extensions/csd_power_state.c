@@ -64,6 +64,10 @@ unsigned csd_pw_audio_arrived(void)
 {
     static unsigned cursor = 0u;
     unsigned a = pw_host_activity;
+    if (csd_gen_state_mode() != CSD_GEN_MODE_OFF) {
+        cursor = a;
+        return 1u;
+    }
     if (a == cursor) return 0u;
     cursor = a;
     return 1u;

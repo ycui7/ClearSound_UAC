@@ -43,6 +43,10 @@ extern "C" {
 #define CSD_GEN_MODE_MULTITONE 4u
 #define CSD_GEN_MODE_NOISE     5u
 #define CSD_GEN_MODE_DC        6u   /* constant offset = amp, both channels */
+#define CSD_GEN_MODE_RAMP      7u   /* triangle/sawtooth with symmetry */
+#define CSD_GEN_MODE_PULSE     8u   /* pulse with duty cycle */
+#define CSD_GEN_MODE_USER      9u   /* arbitrary LUT (DATA VOLATILE) */
+#define CSD_GEN_ARB_MAX_LEN    1024u
 
 /* Sweep domain -- must match csd_gen_domain_t. */
 #define CSD_GEN_DOMAIN_LIN     0u
@@ -84,6 +88,31 @@ int csd_gen_request_arm(unsigned mode, unsigned fs_hz,
                         unsigned f_start_q8, unsigned f_stop_q8,
                         unsigned domain, unsigned amp,
                         unsigned period_ms, int *why);
+
+/* Set extended 33220A parameters applied on the next csd_gen_request_arm(). */
+void csd_gen_set_ext(int offset_q31, unsigned duty_permille,
+                     unsigned sym_permille, unsigned polarity,
+                     unsigned phase_off_u32);
+
+/* Phase 2: Burst & software trigger (*TRG) control. */
+void csd_gen_set_burst(unsigned en, unsigned ncycles,
+                       unsigned period_frames, unsigned trig_bus);
+void csd_gen_trigger(void);
+
+/* Phase 3: Internal modulation (0=OFF, 1=AM, 2=FM, 3=PM, 4=FSK, 5=PWM). */
+#define CSD_GEN_MOD_OFF 0u
+#define CSD_GEN_MOD_AM  1u
+#define CSD_GEN_MOD_FM  2u
+#define CSD_GEN_MOD_PM  3u
+#define CSD_GEN_MOD_FSK 4u
+#define CSD_GEN_MOD_PWM 5u
+void csd_gen_set_mod(unsigned mod_type, unsigned mod_freq_q8,
+                     unsigned param_u32);
+
+/* Phase 4: DATA VOLATILE arbitrary waveform table (up to 4096 Q31 samples). */
+void csd_gen_arb_write(unsigned idx, int val_q31);
+void csd_gen_arb_commit(unsigned len);
+int  csd_gen_arb_read(unsigned idx);
 
 /* Arm a 2..4 tone multitune. tones is the count, f_q8 up to 4 Q8 Hz values.
  * Same threading contract as csd_gen_request_arm(). */
@@ -413,6 +442,20 @@ void csd_mb_get_dopvote(unsigned *frames, unsigned *match,
  * right, int32-as-unsigned, 2^31 full scale.
  */
 int csd_gen_inject(unsigned *s);
+
+/* Dedicated tile[1] FGEN synthesis core + lock-free SPSC ring (csd_gen_mailbox.c).
+ * Offloads csd_gen_fill() from mixer1 so 352.8 kHz and 384 kHz FGEN run with
+ * zero mixer1 deadline slips. */
+void     csd_fgen_task(void);
+void     csd_fgen_ring_set_active(unsigned active);
+unsigned csd_fgen_ring_is_active(void);
+unsigned csd_fgen_ring_count(void);
+void     csd_fgen_ring_push(int l, int r);
+#ifdef __XC__
+int      csd_fgen_ring_pop(int &l, int &r);
+#else
+int      csd_fgen_ring_pop(int *l, int *r);
+#endif
 
 #ifdef __cplusplus
 }

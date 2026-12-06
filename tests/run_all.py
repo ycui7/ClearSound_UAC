@@ -20,6 +20,7 @@ from bitperfect import suite as bp_suite
 from common.config import load_bench_config, stream0_path
 from common.pdf_report import build_pdf_report
 from common.scpi import ScpiMidi
+from fgen import suite as fgen_suite
 from regression import suite as reg_suite
 from scpi import suite as scpi_suite
 
@@ -61,7 +62,7 @@ def main():
     ap.add_argument("--mic", default=cfg["mic_alsa"], help="ALSA device for bench acoustic mic")
     ap.add_argument("--midi", default=cfg["midi_dev"], help="Raw MIDI device for SCPI")
     ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates")
-    ap.add_argument("--only", choices=["scpi", "wire", "acoustic", "regression"], help="Run only one suite")
+    ap.add_argument("--only", choices=["scpi", "wire", "acoustic", "regression", "fgen"], help="Run only one suite")
     ap.add_argument("--no-fault-check", action="store_true", help="Skip trailing fault-injection checks")
     ap.add_argument("--plot-dir", default=None, help="Directory to save acoustic FFT PNGs")
     args = ap.parse_args()
@@ -115,6 +116,13 @@ def main():
                 print(f"- {'PASS' if ok else 'FAIL'} | {name} | {detail}")
             print(f"\n**Subtotal**: {len(reg_res) - len(reg_fails)}/{len(reg_res)} PASSED")
             all_ok &= (len(reg_fails) == 0)
+
+        if args.only in (None, "fgen"):
+            fgen_res = fgen_suite.run_suite(scpi, args.dac)
+            fgen_fails = [r for r in fgen_res if not r[1]]
+            print(f"\n### Table 4: 33220A-Compatible FGEN Suite\n")
+            print(f"**Subtotal**: {len(fgen_res) - len(fgen_fails)}/{len(fgen_res)} PASSED")
+            all_ok &= (len(fgen_fails) == 0)
 
         if all_ok and not args.no_fault_check and args.only is None:
             print("\n### Negative / Fault-Injection & Mixer Gain Self-Test\n")

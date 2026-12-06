@@ -53,6 +53,7 @@ extern unsafe chanend uc_audiohw_diag;
 #define USER_MAIN_FUNCTION_DECLARATIONS     extern void process_xscope(chanend);\
                                             extern void csd_dsp_eq_task(void);\
                                             extern void csd_src_r_task(void);\
+                                            extern void csd_fgen_task(void);\
                                             extern void csd_eq_t0_task_l(void);\
                                             extern void csd_eq_t0_task_r(void);
 
@@ -167,6 +168,12 @@ extern unsafe chanend uc_audiohw_pw;
 #define CSD_EQ_TILE1_ENTRY
 #endif
 
+#ifdef CSD_GEN_EN
+#define CSD_FGEN_TILE1_ENTRY                csd_fgen_task();
+#else
+#define CSD_FGEN_TILE1_ENTRY
+#endif
+
 #define USER_MAIN_CORES     CSD_XSCOPE_HOST_ENTRY \
                             on tile[1]: {\
                                             par\
@@ -178,6 +185,7 @@ extern unsafe chanend uc_audiohw_pw;
                                                 }\
                                                 CSD_PW_TILE1_ENTRY\
                                                 CSD_EQ_TILE1_ENTRY\
+                                                CSD_FGEN_TILE1_ENTRY\
                                             }\
                                         }\
     \

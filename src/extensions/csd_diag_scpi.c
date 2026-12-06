@@ -3556,6 +3556,101 @@ SCPI_FPTR_CMD csd_v2_adc_reg_read(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_reg_write(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_state_q(scpi_t *c);
 
+/* Agilent 33220A-compatible FGEN SCPI callbacks (csd_scpi_33220a.c) */
+int csd_33220a_out_set(scpi_t *c);
+int csd_33220a_out_q(scpi_t *c);
+int csd_33220a_pol_set(scpi_t *c);
+int csd_33220a_pol_q(scpi_t *c);
+int csd_33220a_unsupported(scpi_t *c);
+int csd_33220a_func_set(scpi_t *c);
+int csd_33220a_func_q(scpi_t *c);
+int csd_33220a_sq_dcyc_set(scpi_t *c);
+int csd_33220a_sq_dcyc_q(scpi_t *c);
+int csd_33220a_ramp_sym_set(scpi_t *c);
+int csd_33220a_ramp_sym_q(scpi_t *c);
+int csd_33220a_freq_set(scpi_t *c);
+int csd_33220a_freq_q(scpi_t *c);
+int csd_33220a_phase_set(scpi_t *c);
+int csd_33220a_phase_q(scpi_t *c);
+int csd_33220a_volt_set(scpi_t *c);
+int csd_33220a_volt_q(scpi_t *c);
+int csd_33220a_offs_set(scpi_t *c);
+int csd_33220a_offs_q(scpi_t *c);
+int csd_33220a_high_set(scpi_t *c);
+int csd_33220a_high_q(scpi_t *c);
+int csd_33220a_low_set(scpi_t *c);
+int csd_33220a_low_q(scpi_t *c);
+int csd_33220a_unit_set(scpi_t *c);
+int csd_33220a_unit_q(scpi_t *c);
+int csd_33220a_puls_dcyc_set(scpi_t *c);
+int csd_33220a_puls_dcyc_q(scpi_t *c);
+int csd_33220a_puls_widt_set(scpi_t *c);
+int csd_33220a_puls_widt_q(scpi_t *c);
+int csd_33220a_puls_per_set(scpi_t *c);
+int csd_33220a_puls_per_q(scpi_t *c);
+int csd_33220a_apply_sin(scpi_t *c);
+int csd_33220a_apply_squ(scpi_t *c);
+int csd_33220a_apply_ramp(scpi_t *c);
+int csd_33220a_apply_puls(scpi_t *c);
+int csd_33220a_apply_nois(scpi_t *c);
+int csd_33220a_apply_dc(scpi_t *c);
+int csd_33220a_apply_q(scpi_t *c);
+int csd_33220a_swe_state_set(scpi_t *c);
+int csd_33220a_swe_state_q(scpi_t *c);
+int csd_33220a_swe_spac_set(scpi_t *c);
+int csd_33220a_swe_spac_q(scpi_t *c);
+int csd_33220a_swe_time_set(scpi_t *c);
+int csd_33220a_swe_time_q(scpi_t *c);
+int csd_33220a_fstart_set(scpi_t *c);
+int csd_33220a_fstart_q(scpi_t *c);
+int csd_33220a_fstop_set(scpi_t *c);
+int csd_33220a_fstop_q(scpi_t *c);
+int csd_33220a_bur_state_set(scpi_t *c);
+int csd_33220a_bur_state_q(scpi_t *c);
+int csd_33220a_bur_mode_set(scpi_t *c);
+int csd_33220a_bur_mode_q(scpi_t *c);
+int csd_33220a_bur_ncyc_set(scpi_t *c);
+int csd_33220a_bur_ncyc_q(scpi_t *c);
+int csd_33220a_bur_per_set(scpi_t *c);
+int csd_33220a_bur_per_q(scpi_t *c);
+int csd_33220a_trig_src_set(scpi_t *c);
+int csd_33220a_trig_src_q(scpi_t *c);
+int csd_33220a_trg(scpi_t *c);
+int csd_33220a_mod_src_set(scpi_t *c);
+int csd_33220a_mod_src_q(scpi_t *c);
+int csd_33220a_am_state_set(scpi_t *c);
+int csd_33220a_am_state_q(scpi_t *c);
+int csd_33220a_am_depth_set(scpi_t *c);
+int csd_33220a_am_depth_q(scpi_t *c);
+int csd_33220a_am_freq_set(scpi_t *c);
+int csd_33220a_am_freq_q(scpi_t *c);
+int csd_33220a_fm_state_set(scpi_t *c);
+int csd_33220a_fm_state_q(scpi_t *c);
+int csd_33220a_fm_dev_set(scpi_t *c);
+int csd_33220a_fm_dev_q(scpi_t *c);
+int csd_33220a_fm_freq_set(scpi_t *c);
+int csd_33220a_fm_freq_q(scpi_t *c);
+int csd_33220a_pm_state_set(scpi_t *c);
+int csd_33220a_pm_state_q(scpi_t *c);
+int csd_33220a_pm_dev_set(scpi_t *c);
+int csd_33220a_pm_dev_q(scpi_t *c);
+int csd_33220a_pm_freq_set(scpi_t *c);
+int csd_33220a_pm_freq_q(scpi_t *c);
+int csd_33220a_fsk_state_set(scpi_t *c);
+int csd_33220a_fsk_state_q(scpi_t *c);
+int csd_33220a_fsk_freq_set(scpi_t *c);
+int csd_33220a_fsk_freq_q(scpi_t *c);
+int csd_33220a_fsk_rate_set(scpi_t *c);
+int csd_33220a_fsk_rate_q(scpi_t *c);
+int csd_33220a_pwm_state_set(scpi_t *c);
+int csd_33220a_pwm_state_q(scpi_t *c);
+int csd_33220a_pwm_dev_set(scpi_t *c);
+int csd_33220a_pwm_dev_q(scpi_t *c);
+int csd_33220a_pwm_freq_set(scpi_t *c);
+int csd_33220a_pwm_freq_q(scpi_t *c);
+int csd_33220a_apply_user(scpi_t *c);
+int csd_33220a_data_vol(scpi_t *c);
+
 static const scpi_command_t csd_commands[] = {
     /* IEEE 488.2 mandated subset */
     { .pattern = "*IDN?",  .callback = q_idn     },   /* ours, not CoreIdnQ: see q_idn */
@@ -3793,6 +3888,114 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "FGEN:STATe",              .callback = gen_off },
     { .pattern = "FGEN:STATe?",             .callback = gen_state_q },
     { .pattern = "FGEN:OFF",                .callback = gen_off },
+
+    /* Agilent / Keysight 33220A-compatible FGEN SCPI tree (Phase 1) */
+    { .pattern = "OUTPut",                          .callback = csd_33220a_out_set },
+    { .pattern = "OUTPut?",                         .callback = csd_33220a_out_q },
+    { .pattern = "OUTPut:STATe",                    .callback = csd_33220a_out_set },
+    { .pattern = "OUTPut:STATe?",                   .callback = csd_33220a_out_q },
+    { .pattern = "OUTPut:POLarity",                 .callback = csd_33220a_pol_set },
+    { .pattern = "OUTPut:POLarity?",                .callback = csd_33220a_pol_q },
+    { .pattern = "OUTPut:LOAD",                     .callback = csd_33220a_unsupported },
+    { .pattern = "OUTPut:SYNC",                     .callback = csd_33220a_unsupported },
+    { .pattern = "FUNCtion",                        .callback = csd_33220a_func_set },
+    { .pattern = "FUNCtion?",                       .callback = csd_33220a_func_q },
+    { .pattern = "FUNCtion:SHAPe",                  .callback = csd_33220a_func_set },
+    { .pattern = "FUNCtion:SHAPe?",                 .callback = csd_33220a_func_q },
+    { .pattern = "FUNCtion:SQUare:DCYCle",          .callback = csd_33220a_sq_dcyc_set },
+    { .pattern = "FUNCtion:SQUare:DCYCle?",         .callback = csd_33220a_sq_dcyc_q },
+    { .pattern = "FUNCtion:RAMP:SYMMetry",          .callback = csd_33220a_ramp_sym_set },
+    { .pattern = "FUNCtion:RAMP:SYMMetry?",         .callback = csd_33220a_ramp_sym_q },
+    { .pattern = "FREQuency",                       .callback = csd_33220a_freq_set },
+    { .pattern = "FREQuency?",                      .callback = csd_33220a_freq_q },
+    { .pattern = "PHASe",                           .callback = csd_33220a_phase_set },
+    { .pattern = "PHASe?",                          .callback = csd_33220a_phase_q },
+    { .pattern = "VOLTage",                         .callback = csd_33220a_volt_set },
+    { .pattern = "VOLTage?",                        .callback = csd_33220a_volt_q },
+    { .pattern = "VOLTage:OFFSet",                  .callback = csd_33220a_offs_set },
+    { .pattern = "VOLTage:OFFSet?",                 .callback = csd_33220a_offs_q },
+    { .pattern = "VOLTage:HIGH",                    .callback = csd_33220a_high_set },
+    { .pattern = "VOLTage:HIGH?",                   .callback = csd_33220a_high_q },
+    { .pattern = "VOLTage:LOW",                     .callback = csd_33220a_low_set },
+    { .pattern = "VOLTage:LOW?",                    .callback = csd_33220a_low_q },
+    { .pattern = "VOLTage:UNIT",                    .callback = csd_33220a_unit_set },
+    { .pattern = "VOLTage:UNIT?",                   .callback = csd_33220a_unit_q },
+    { .pattern = "PULSe:DCYCle",                    .callback = csd_33220a_puls_dcyc_set },
+    { .pattern = "PULSe:DCYCle?",                   .callback = csd_33220a_puls_dcyc_q },
+    { .pattern = "PULSe:WIDTh",                     .callback = csd_33220a_puls_widt_set },
+    { .pattern = "PULSe:WIDTh?",                    .callback = csd_33220a_puls_widt_q },
+    { .pattern = "PULSe:PERiod",                    .callback = csd_33220a_puls_per_set },
+    { .pattern = "PULSe:PERiod?",                   .callback = csd_33220a_puls_per_q },
+    { .pattern = "APPLy:SINusoid",                  .callback = csd_33220a_apply_sin },
+    { .pattern = "APPLy:SQUare",                    .callback = csd_33220a_apply_squ },
+    { .pattern = "APPLy:RAMP",                      .callback = csd_33220a_apply_ramp },
+    { .pattern = "APPLy:PULSe",                     .callback = csd_33220a_apply_puls },
+    { .pattern = "APPLy:NOISe",                     .callback = csd_33220a_apply_nois },
+    { .pattern = "APPLy:DC",                        .callback = csd_33220a_apply_dc },
+    { .pattern = "APPLy?",                          .callback = csd_33220a_apply_q },
+    { .pattern = "SWEep:STATe",                     .callback = csd_33220a_swe_state_set },
+    { .pattern = "SWEep:STATe?",                    .callback = csd_33220a_swe_state_q },
+    { .pattern = "SWEep:SPACing",                   .callback = csd_33220a_swe_spac_set },
+    { .pattern = "SWEep:SPACing?",                  .callback = csd_33220a_swe_spac_q },
+    { .pattern = "SWEep:TIME",                      .callback = csd_33220a_swe_time_set },
+    { .pattern = "SWEep:TIME?",                     .callback = csd_33220a_swe_time_q },
+    { .pattern = "FREQuency:STARt",                 .callback = csd_33220a_fstart_set },
+    { .pattern = "FREQuency:STARt?",                .callback = csd_33220a_fstart_q },
+    { .pattern = "FREQuency:STOP",                  .callback = csd_33220a_fstop_set },
+    { .pattern = "FREQuency:STOP?",                 .callback = csd_33220a_fstop_q },
+    { .pattern = "BURSt:STATe",                     .callback = csd_33220a_bur_state_set },
+    { .pattern = "BURSt:STATe?",                    .callback = csd_33220a_bur_state_q },
+    { .pattern = "BURSt:MODE",                      .callback = csd_33220a_bur_mode_set },
+    { .pattern = "BURSt:MODE?",                     .callback = csd_33220a_bur_mode_q },
+    { .pattern = "BURSt:NCYCles",                   .callback = csd_33220a_bur_ncyc_set },
+    { .pattern = "BURSt:NCYCles?",                  .callback = csd_33220a_bur_ncyc_q },
+    { .pattern = "BURSt:INTernal:PERiod",           .callback = csd_33220a_bur_per_set },
+    { .pattern = "BURSt:INTernal:PERiod?",          .callback = csd_33220a_bur_per_q },
+    { .pattern = "TRIGger:SOURce",                  .callback = csd_33220a_trig_src_set },
+    { .pattern = "TRIGger:SOURce?",                 .callback = csd_33220a_trig_src_q },
+    { .pattern = "*TRG",                            .callback = csd_33220a_trg },
+    { .pattern = "AM:STATe",                        .callback = csd_33220a_am_state_set },
+    { .pattern = "AM:STATe?",                       .callback = csd_33220a_am_state_q },
+    { .pattern = "AM:DEPTh",                        .callback = csd_33220a_am_depth_set },
+    { .pattern = "AM:DEPTh?",                       .callback = csd_33220a_am_depth_q },
+    { .pattern = "AM:INTernal:FREQuency",           .callback = csd_33220a_am_freq_set },
+    { .pattern = "AM:INTernal:FREQuency?",          .callback = csd_33220a_am_freq_q },
+    { .pattern = "AM:SOURce",                       .callback = csd_33220a_mod_src_set },
+    { .pattern = "AM:SOURce?",                      .callback = csd_33220a_mod_src_q },
+    { .pattern = "FM:STATe",                        .callback = csd_33220a_fm_state_set },
+    { .pattern = "FM:STATe?",                       .callback = csd_33220a_fm_state_q },
+    { .pattern = "FM:DEViation",                    .callback = csd_33220a_fm_dev_set },
+    { .pattern = "FM:DEViation?",                   .callback = csd_33220a_fm_dev_q },
+    { .pattern = "FM:INTernal:FREQuency",           .callback = csd_33220a_fm_freq_set },
+    { .pattern = "FM:INTernal:FREQuency?",          .callback = csd_33220a_fm_freq_q },
+    { .pattern = "FM:SOURce",                       .callback = csd_33220a_mod_src_set },
+    { .pattern = "FM:SOURce?",                      .callback = csd_33220a_mod_src_q },
+    { .pattern = "PM:STATe",                        .callback = csd_33220a_pm_state_set },
+    { .pattern = "PM:STATe?",                       .callback = csd_33220a_pm_state_q },
+    { .pattern = "PM:DEViation",                    .callback = csd_33220a_pm_dev_set },
+    { .pattern = "PM:DEViation?",                   .callback = csd_33220a_pm_dev_q },
+    { .pattern = "PM:INTernal:FREQuency",           .callback = csd_33220a_pm_freq_set },
+    { .pattern = "PM:INTernal:FREQuency?",          .callback = csd_33220a_pm_freq_q },
+    { .pattern = "PM:SOURce",                       .callback = csd_33220a_mod_src_set },
+    { .pattern = "PM:SOURce?",                      .callback = csd_33220a_mod_src_q },
+    { .pattern = "FSK:STATe",                       .callback = csd_33220a_fsk_state_set },
+    { .pattern = "FSK:STATe?",                      .callback = csd_33220a_fsk_state_q },
+    { .pattern = "FSK:FREQuency",                   .callback = csd_33220a_fsk_freq_set },
+    { .pattern = "FSK:FREQuency?",                  .callback = csd_33220a_fsk_freq_q },
+    { .pattern = "FSK:INTernal:RATE",               .callback = csd_33220a_fsk_rate_set },
+    { .pattern = "FSK:INTernal:RATE?",              .callback = csd_33220a_fsk_rate_q },
+    { .pattern = "FSK:SOURce",                      .callback = csd_33220a_mod_src_set },
+    { .pattern = "FSK:SOURce?",                     .callback = csd_33220a_mod_src_q },
+    { .pattern = "PWM:STATe",                       .callback = csd_33220a_pwm_state_set },
+    { .pattern = "PWM:STATe?",                      .callback = csd_33220a_pwm_state_q },
+    { .pattern = "PWM:DEViation:DCYCle",            .callback = csd_33220a_pwm_dev_set },
+    { .pattern = "PWM:DEViation:DCYCle?",           .callback = csd_33220a_pwm_dev_q },
+    { .pattern = "PWM:INTernal:FREQuency",          .callback = csd_33220a_pwm_freq_set },
+    { .pattern = "PWM:INTernal:FREQuency?",         .callback = csd_33220a_pwm_freq_q },
+    { .pattern = "PWM:SOURce",                      .callback = csd_33220a_mod_src_set },
+    { .pattern = "PWM:SOURce?",                     .callback = csd_33220a_mod_src_q },
+    { .pattern = "APPLy:USER",                      .callback = csd_33220a_apply_user },
+    { .pattern = "DATA",                            .callback = csd_33220a_data_vol },
 #ifndef SPECIALTYCIRCUITS_RELEASE
     { .pattern = "DIAG:I2C:READ?",          .callback = csd_v2_i2c_read },
     { .pattern = "DIAG:I2C:WRITe",          .callback = csd_v2_i2c_write },

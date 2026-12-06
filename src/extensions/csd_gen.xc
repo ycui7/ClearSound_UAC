@@ -13,6 +13,7 @@
 // boundary. That is what this file does. The descriptor itself is copied in
 // one shot by the audio thread, so a command that lands mid-frame cannot
 // produce a waveform assembled from two different commands.
+#include <xs1.h>
 #include "csd_gen.h"
 #include "csd_gen_core.h"
 
@@ -36,6 +37,9 @@ CSD_GEN_STATIC_ASSERT(CSD_GEN_MODE_SWEEP     == (unsigned)CSD_GEN_SWEEP,     swe
 CSD_GEN_STATIC_ASSERT(CSD_GEN_MODE_MULTITONE == (unsigned)CSD_GEN_MULTITONE, multitone);
 CSD_GEN_STATIC_ASSERT(CSD_GEN_MODE_NOISE     == (unsigned)CSD_GEN_NOISE,     noise);
 CSD_GEN_STATIC_ASSERT(CSD_GEN_MODE_DC        == (unsigned)CSD_GEN_DC,        dc);
+CSD_GEN_STATIC_ASSERT(CSD_GEN_MODE_RAMP      == (unsigned)CSD_GEN_RAMP,      ramp);
+CSD_GEN_STATIC_ASSERT(CSD_GEN_MODE_PULSE     == (unsigned)CSD_GEN_PULSE,     pulse);
+CSD_GEN_STATIC_ASSERT(CSD_GEN_MODE_USER      == (unsigned)CSD_GEN_USER,      user);
 CSD_GEN_STATIC_ASSERT(CSD_GEN_DOMAIN_LIN     == (unsigned)CSD_GEN_LIN,       lin);
 CSD_GEN_STATIC_ASSERT(CSD_GEN_DOMAIN_LOG     == (unsigned)CSD_GEN_LOG,       log);
 CSD_GEN_STATIC_ASSERT(CSD_GEN_MAX_PERIOD_MS  == (unsigned)CSD_GEN_PERIOD_MAX_MS, period);
@@ -46,7 +50,7 @@ CSD_GEN_STATIC_ASSERT(CSD_GEN_HZ_SCALE       == (1u << CSD_GEN_HZ_SHIFT), hzscal
  * is indexed the same way). Anything else is refused at arm time -- see the
  * note in csd_gen.h about a generator that happily arms at a non-rate. */
 static const unsigned csd_gen_rates[] = {
-    44100u, 48000u, 88200u, 96000u, 176400u, 192000u
+    44100u, 48000u, 88200u, 96000u, 176400u, 192000u, 352800u, 384000u
 };
 
 int csd_gen_fs_supported(unsigned fs_hz)
@@ -171,6 +175,79 @@ static int csd_gen_check_freq(unsigned f_q8, unsigned fs_hz)
     return f_q8 <= nyq;
 }
 
+static int      s_ext_offset = 0;
+static unsigned s_ext_duty   = 500u;
+static unsigned s_ext_sym    = 500u;
+static unsigned s_ext_pol    = 0u;
+static unsigned s_ext_phase  = 0u;
+static unsigned s_burst_en   = 0u;
+static unsigned s_burst_ncyc = 1u;
+static unsigned s_burst_perf = 4800u;
+static unsigned s_trig_bus   = 0u;
+static unsigned s_trig_seq   = 0u;
+static unsigned s_trig_seen  = 0u;
+static unsigned s_mod_type   = 0u;
+static unsigned s_mod_fq8    = 25600u;
+static unsigned s_mod_param  = 0u;
+static int32_t  s_arb_tbl[CSD_GEN_ARB_MAX_LEN];
+static unsigned s_arb_len    = 0u;
+static unsigned s_live_fs_hz = 48000u;
+
+unsigned csd_gen_live_fs(void)
+{
+    return csd_gen_load(&s_live_fs_hz);
+}
+
+int csd_gen_arb_read(unsigned idx)
+{
+    return (idx < CSD_GEN_ARB_MAX_LEN) ? (int)s_arb_tbl[idx] : 0;
+}
+
+void csd_gen_arb_write(unsigned idx, int val_q31)
+{
+    if (idx < CSD_GEN_ARB_MAX_LEN) s_arb_tbl[idx] = (int32_t)val_q31;
+}
+
+void csd_gen_arb_commit(unsigned len)
+{
+    if (len > CSD_GEN_ARB_MAX_LEN) len = CSD_GEN_ARB_MAX_LEN;
+    s_arb_len = len;
+}
+
+void csd_gen_set_mod(unsigned mod_type, unsigned mod_freq_q8,
+                     unsigned param_u32)
+{
+    s_mod_type  = mod_type;
+    s_mod_fq8   = mod_freq_q8;
+    s_mod_param = param_u32;
+}
+
+void csd_gen_set_burst(unsigned en, unsigned ncycles,
+                       unsigned period_frames, unsigned trig_bus)
+{
+    s_burst_en   = en ? 1u : 0u;
+    s_burst_ncyc = ncycles ? ncycles : 1u;
+    s_burst_perf = period_frames ? period_frames : 4800u;
+    s_trig_bus   = trig_bus ? 1u : 0u;
+}
+
+void csd_gen_trigger(void)
+{
+    unsigned v = csd_gen_load(&s_trig_seq);
+    csd_gen_store(&s_trig_seq, v + 1u);
+}
+
+void csd_gen_set_ext(int offset_q31, unsigned duty_permille,
+                     unsigned sym_permille, unsigned polarity,
+                     unsigned phase_off_u32)
+{
+    s_ext_offset = offset_q31;
+    s_ext_duty   = duty_permille;
+    s_ext_sym    = sym_permille;
+    s_ext_pol    = polarity ? 1u : 0u;
+    s_ext_phase  = phase_off_u32;
+}
+
 int csd_gen_request_arm(unsigned mode, unsigned fs_hz,
                         unsigned f_start_q8, unsigned f_stop_q8,
                         unsigned domain, unsigned amp,
@@ -182,7 +259,7 @@ int csd_gen_request_arm(unsigned mode, unsigned fs_hz,
         if (why) *why = CSD_GEN_REJ_FS;
         return -1;
     }
-    if (mode > CSD_GEN_MODE_DC) {
+    if (mode > CSD_GEN_MODE_USER) {
         csd_gen_reject(CSD_GEN_REJ_MODE);
         if (why) *why = CSD_GEN_REJ_MODE;
         return -1;
@@ -225,6 +302,25 @@ int csd_gen_request_arm(unsigned mode, unsigned fs_hz,
      * one place instead of repeating them as literals in this file. */
     int core_why = 0;
     csd_gen_reset(&csd_gen_pend);
+    csd_gen_pend.offset        = (int32_t)s_ext_offset;
+    csd_gen_pend.duty_permille = s_ext_duty;
+    csd_gen_pend.sym_permille  = s_ext_sym;
+    csd_gen_pend.polarity      = s_ext_pol;
+    csd_gen_pend.phase_off     = (uint32_t)s_ext_phase;
+    csd_gen_pend.burst_en      = s_burst_en;
+    csd_gen_pend.burst_ncycles = s_burst_ncyc;
+    csd_gen_pend.burst_per_frames = s_burst_perf;
+    csd_gen_pend.trig_bus      = s_trig_bus;
+    csd_gen_pend.burst_active  = 0u;
+    csd_gen_pend.burst_cyc_rem = 0u;
+    csd_gen_pend.burst_per_cnt = 0u;
+    csd_gen_pend.burst_prev_ph = 0u;
+    csd_gen_pend.mod_type      = s_mod_type;
+    csd_gen_pend.mod_freq_q8   = (uint32_t)s_mod_fq8;
+    csd_gen_pend.mod_param     = (uint32_t)s_mod_param;
+    csd_gen_pend.mod_ph        = 0u;
+    csd_gen_pend.mod_pfrac     = 0ull;
+    csd_gen_pend.arb_len       = s_arb_len;
     if (csd_gen_wave(&csd_gen_pend, fs_hz, mode,
                      (uint32_t)f_start_q8, (uint32_t)f_stop_q8,
                      domain, (uint32_t)amp, (uint64_t)period_ms,
@@ -355,6 +451,20 @@ void csd_gen_fill(int samp[2])
      * the array sizes, and the harmonic loop breaks on Nyquist), and XC's
      * checked indexing here would put a compare per term in the 21 us frame. */
     unsafe {
+        unsigned tseq = csd_gen_load(&s_trig_seq);
+        if (tseq != s_trig_seen) {
+            s_trig_seen = tseq;
+            if (csd_gen.burst_en) {
+                csd_gen.burst_active  = 1u;
+                csd_gen.burst_cyc_rem = csd_gen.burst_ncycles ? csd_gen.burst_ncycles : 1u;
+                csd_gen.phase[0] = 0u; csd_gen.pfrac[0] = 0ull;
+                csd_gen.burst_prev_ph = 0u;
+            } else if (csd_gen.mode == CSD_GEN_SWEEP && csd_gen.trig_bus) {
+                csd_gen.burst_active = 1u;
+                csd_gen.n = 0ull;
+                csd_gen.phase[0] = 0u; csd_gen.pfrac[0] = 0ull;
+            }
+        }
         csd_gen_sample(&csd_gen, (int32_t *)samp);
     }
 }
@@ -440,18 +550,8 @@ unsigned csd_gen_mix_dop(void)
 
 void csd_gen_mix_begin(int hostL, int hostR, unsigned dsd_mode)
 {
-    /* Adopt first, then emit -- same boundary rule as csd_gen_inject(), so a
-     * burst's first sample is the first sample of the wave. */
-    csd_gen_apply_pending();
-
-    /* Collect a stream-start rate the audio thread left for us. */
-    unsigned want = csd_mb_get_rate();
-    if (want != csd_gen_mix_fs && want != 0u) {
-        csd_gen_mix_fs = want;
-        csd_gen_notify_rate(want);
-    }
     csd_gen_mix_dsd = dsd_mode;
-    csd_gen_mix_armed = (csd_gen.mode != (unsigned)CSD_GEN_OFF);
+    csd_gen_mix_armed = csd_fgen_ring_is_active();
 
     /* Per-source gains, read ONCE per frame into frame state so every
      * channel in this frame sees the same pair (the word is packed precisely
@@ -460,25 +560,9 @@ void csd_gen_mix_begin(int hostL, int hostR, unsigned dsd_mode)
     csd_gen_mix_w_host = (packed & 0xFFFFu);
     csd_gen_mix_w_gen  = (packed >> 16);
 
-    /* DoP detection on the RAW host pair, BEFORE the sum. Once the tone is
-     * added the marker bytes are gone, and lib_xua's own DoDsdDopCheck runs
-     * downstream of us on that same buffer -- without this the stream would
-     * never enter DoP while the generator is armed, and we would sum a tone
-     * into what is really DSD payload. Detection therefore lives here in a
-     * mixer build; its verdict reaches the DSP bypass via csd_gen_mix_dop().
-     *
-     * Voting, not per-frame truth: PCM carrying marker bytes in both channels
-     * is ~2^-16 per frame, so 4 votes latch and 8 contrary votes release.
-     * Err toward "is DoP": a false latch only bypasses the tone, a missed
-     * latch corrupts DSD. */
+    /* DoP detection on the RAW host pair, BEFORE the sum. */
     int match = CSD_GEN_DOP_MARK((unsigned)hostL) &&
                 CSD_GEN_DOP_MARK((unsigned)hostR);
-    /* The late-latch telemetry that used to sit here is REMOVED as attributed
-     * (rig/dop_vote_probe.py: the 27,509-frame burst was ffmpeg startup
-     * latency, match rate 1.000, self-converging). It was four cross-TU
-     * accesses per frame on a hard real-time thread for a question that is
-     * closed -- and the case-A ladder (factory +1.0 -> mixer+gen +11.7) says
-     * per-frame work on this thread is not free. */
     if (match) {
         csd_gen_mix_leave = 0;
         if (csd_gen_mix_votes < 4 && ++csd_gen_mix_votes >= 4)
@@ -491,23 +575,65 @@ void csd_gen_mix_begin(int hostL, int hostR, unsigned dsd_mode)
         }
     }
 
-    /* The user gate: native DSD or DoP => the generator stays out of the data
-     * path. It stays ARMED (SCPI still reports the wave) and resumes when the
-     * host returns to plain PCM, with no re-arm. */
-    /* The suppress paths MUST clear valid: csd_gen_mix_sample() sums
-     * csd_gen_mix_wave whenever valid is set, so a stale wave left over from
-     * a pre-latch frame would keep being ADDED to DSD payload even while the
-     * counters report suppression. The rig caught this as emit+sup_dop
-     * equalling the frame count with a long pre-latch window; without the
-     * clear, "suppressed" meant only "the counters stopped", not "the data
-     * path stopped". */
     if (!csd_gen_mix_armed) { csd_gen_mix_valid = 0u; return; }
     if (csd_gen_mix_dsd != 0u) { csd_gen_mix_valid = 0u; csd_gen_note(1u); return; }
     if (csd_mb_get_dop() != 0u) { csd_gen_mix_valid = 0u; csd_gen_note(2u); return; }
 
-    csd_gen_fill(csd_gen_mix_wave);           /* advances the NCO exactly once */
-    csd_gen_mix_valid = 1u;
-    csd_gen_note(0u);
+    /* O(1) pop from the dedicated csd_fgen_task() SPSC ring. */
+    int wl = 0, wr = 0;
+    if (csd_fgen_ring_pop(wl, wr)) {
+        csd_gen_mix_wave[0] = wl;
+        csd_gen_mix_wave[1] = wr;
+        csd_gen_mix_valid = 1u;
+        csd_gen_note(0u);
+    } else {
+        csd_gen_mix_valid = 0u;
+    }
+}
+
+void csd_fgen_task(void)
+{
+    timer t;
+    unsigned now;
+    while (1) {
+        csd_gen_apply_pending();
+
+        unsigned want = csd_mb_get_rate();
+        if (want != csd_gen_mix_fs && want != 0u) {
+            csd_gen_mix_fs = want;
+            csd_gen_notify_rate(want);
+        }
+
+        if (csd_gen.mode == (unsigned)CSD_GEN_OFF) {
+            csd_fgen_ring_set_active(0u);
+            t :> now;
+            t when timerafter(now + 1000u) :> void; /* 10 us idle sleep */
+            continue;
+        }
+
+        csd_fgen_ring_set_active(1u);
+
+        /* Top up the 128-frame SPSC ring in 8-frame bursts to amortize
+         * command/count checks at 384 kHz (2.6 us/frame). */
+        while (csd_fgen_ring_count() < 112u) {
+            if (csd_gen_load(&csd_gen_cmd) != csd_gen_load(&csd_gen_adopted)) {
+                csd_gen_apply_pending();
+                if (csd_gen.mode == (unsigned)CSD_GEN_OFF) {
+                    csd_fgen_ring_set_active(0u);
+                    break;
+                }
+            }
+            for (unsigned b = 0u; b < 8u; b++) {
+                int pair[2];
+                csd_gen_fill(pair);
+                csd_fgen_ring_push(pair[0], pair[1]);
+            }
+        }
+
+        /* Yield briefly when ring is topped up (0.5 us). */
+        t :> now;
+        t when timerafter(now + 50u) :> void;
+    }
 }
 
 int csd_gen_mix_sample(unsigned ch, int host)
@@ -602,6 +728,9 @@ unsigned csd_gen_state_tones(void)    { return csd_gen.tones; }
  * is not. */
 void csd_gen_notify_rate(unsigned fs_hz)
 {
+    if (csd_gen_fs_supported(fs_hz)) {
+        csd_gen_store(&s_live_fs_hz, fs_hz);
+    }
     if (csd_gen.mode == (unsigned)CSD_GEN_OFF) return;
     if (!csd_gen_fs_supported(fs_hz)) return;
     /* Keep the pending view consistent too, or a pending command adopted after
