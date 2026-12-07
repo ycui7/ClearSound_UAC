@@ -67,12 +67,7 @@ static void t0_dop_check(unsigned l, unsigned r)
 
 unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
 {
-    if (t0_dsd) {
-        csd_eq_t0_stage_r = r;
-        return l;
-    }
-    t0_dop_check(l, r);
-    if (t0_dop || !t0_engaged) {
+    if (t0_dsd || !t0_engaged) {
         csd_eq_t0_stage_r = r;
         return l;
     }

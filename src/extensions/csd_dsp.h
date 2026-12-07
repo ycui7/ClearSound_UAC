@@ -107,7 +107,7 @@ unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps);
 #define CSD_KERNEL_FIR_TAPS_AT_48   4096u
 #define CSD_KERNEL_FIR_TAPS_AT_96   4096u
 #define CSD_KERNEL_FIR_TAPS_AT_192  1792u
-#define CSD_KERNEL_FIR_TAPS_AT_384   768u
+#define CSD_KERNEL_FIR_TAPS_AT_384   192u
 
 void csd_dsp_kernel_publish(unsigned id, unsigned taps, const int32_t *coef);
 unsigned csd_dsp_kernel_max_taps_for(unsigned id);   /* 0 = unknown target   */

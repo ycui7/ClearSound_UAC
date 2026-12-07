@@ -320,3 +320,10 @@ the missing dependency. Items below are the dependencies.
     The rig now reloads the image via `rig/load_xe.sh` -- promoted out of scratch,
     which is pruned after 24 h -- and reads back after re-enumeration. Boot adopt
     is real: `csd_diag_midi.xc` calls `csd_mb_put_trim()` after the flash load.
+
+12. **EQ kernel QSPI flash persistence layout: separate metadata sector. [DONE]**
+    Implemented in `csd_trim_store.c`: all 8 per-rate 32-byte `eq_fl_hdr_t`
+    headers (256 B total) live in a dedicated 4 KB metadata sector at `0x10000`,
+    and all 8 coefficient arrays are tightly packed and 4 KB sector-aligned at
+    `0x11000..0x26FFF` (`4096` taps = 16 KB exact, `2048` taps = 8 KB exact,
+    `1792` taps = 8 KB, `768`/`192` taps = 4 KB -> 92 KB total, zero spillover).
