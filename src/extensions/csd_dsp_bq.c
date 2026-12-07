@@ -80,8 +80,9 @@ static unsigned fir_head = 0;                      /* task-owned circular idx */
  * readback answers from the REQUEST side (what the host composed) exactly
  * like PRESet? reports the posted request, and the task-applied truth is
  * INFO? field eq_kernel_src. */
-extern volatile int32_t  csd_k_word[CSD_KERNEL_MAX_TAPS]; /* host-composed kernel; defined in csd_dsp_store.c (.dp.bss.large) */
-#define k_word csd_k_word
+extern volatile int32_t  csd_k_word[1];
+static const int32_t    *k_word_ptr = 0;
+#define k_word k_word_ptr
 static volatile unsigned k_id    = CSD_KERNEL_ID_FIR;
 static volatile unsigned k_taps  = 1;
 static volatile unsigned k_width = CSD_KERNEL_WIDTH_BITS;
@@ -289,7 +290,7 @@ void csd_dsp_kernel_publish(unsigned id, unsigned taps, const int32_t *coef)
 {
     const unsigned rt = csd_eq_cfg_idx_get();
     const unsigned pw = csd_dsp_kernel_payload_words(id, taps);
-    for (unsigned i = 0; i < pw; i++) k_word[i] = coef[i];
+    k_word_ptr = coef;
     k_id = id; k_taps = taps;
     k_width = CSD_KERNEL_WIDTH_BITS; k_q = CSD_KERNEL_Q_SHIFT;
     k_rate = rt;
@@ -313,7 +314,7 @@ int32_t csd_dsp_bq_coef_read(unsigned idx)
      * inspect one word at a time). Biquad index space is 0..4; the FIR
      * target answers any idx < taps of a loaded FIR, else 0. */
     if (k_en) {
-        if (idx < k_taps) return k_word[idx];
+        if (idx < k_taps && k_word_ptr) return k_word_ptr[idx];
         return 0;
     }
     if (idx >= 5u) return 0;

@@ -15,6 +15,10 @@ extern "C" {
 extern unsigned csd_eq_t0_stage_r;
 unsigned csd_eq_t0_handoff(unsigned l, unsigned r);
 void csd_eq_t0_set_rate(unsigned hz);
+unsigned csd_eq_t0_poll_rate_change(void);
+void csd_eq_t0_reload_from_flash(unsigned hz);
+void csd_eq_t0_persist_cur(void);
+void csd_eq_t0_erase_cur(void);
 void csd_eq_t0_set_dsd(unsigned dsd);
 
 void csd_eq_t0_coef_write(unsigned idx, int val);

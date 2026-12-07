@@ -125,6 +125,12 @@ int csd_trim_save_now(void);
  * The escape hatch after a bisect leaves a record this image cannot use. */
 void csd_trim_reset_defaults(void);
 
+/* Per-rate EQ kernel persistence in QSPI flash data partition (tile[0] only).
+ * 8 slots (44.1k..384k) at offset 0x10000 + slot*0x4000 (16 KB each). */
+int csd_eq_flash_save(unsigned rate_hz, unsigned taps, const int *coef);
+int csd_eq_flash_load(unsigned rate_hz, unsigned *out_taps, int *out_coef, unsigned max_taps);
+int csd_eq_flash_erase(unsigned rate_hz);
+
 #ifdef __cplusplus
 }
 #endif

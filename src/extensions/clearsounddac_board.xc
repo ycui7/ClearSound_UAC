@@ -895,6 +895,10 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                          * the producer's copy is bounded, no starvation */
                     }
                 }
+                unsigned nhz = csd_eq_t0_poll_rate_change();
+                if (nhz) {
+                    csd_eq_t0_reload_from_flash(nhz);
+                }
                 vol_mb_now += 1000000;              /* 1 ms @ 100 MHz */
             }
             break;
@@ -1132,10 +1136,14 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                         csd_eq_t0_coef_commit(taps);
                     }
                     c[i] <: 1u;
+                    if (off + cnt >= taps) {
+                        csd_eq_t0_persist_cur();
+                    }
                 }
                 else if (cmd == AUDIOHW_CMD_EQ_RESTORE)
                 {
                     csd_eq_t0_coef_restore();
+                    csd_eq_t0_erase_cur();
                     c[i] <: 1u;
                 }
                 else if (cmd == AUDIOHW_CMD_EQ_SET_EN)

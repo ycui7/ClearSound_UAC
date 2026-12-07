@@ -7,13 +7,14 @@
 #include "xmath/filter.h"
 #include "csd_dsp.h"
 #include "csd_eq_t0.h"
+#include "csd_trim_store.h"
 
 #define CSD_T0_RING_LOG2 6
 #define CSD_T0_RING_LEN  (1u << CSD_T0_RING_LOG2)
 #define CSD_T0_RING_MASK (CSD_T0_RING_LEN - 1u)
 
-static volatile int t0_rin[CSD_T0_RING_LEN][2];
-static volatile int t0_rout[CSD_T0_RING_LEN][2];
+static int t0_rin[CSD_T0_RING_LEN][2];
+static int t0_rout[CSD_T0_RING_LEN][2];
 static volatile unsigned t0_wr_pub;
 static volatile unsigned t0_rd[2];
 static volatile unsigned t0_done[2];
@@ -82,8 +83,10 @@ unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
         t0_ord_loc = t0_wr_loc;
     }
 
-    if ((t0_wr_loc - t0_rd[0]) >= CSD_T0_RING_LEN ||
-        (t0_wr_loc - t0_rd[1]) >= CSD_T0_RING_LEN) {
+    unsigned d0 = t0_done[0];
+    unsigned d1 = t0_done[1];
+    if ((t0_wr_loc - d0) >= CSD_T0_RING_LEN ||
+        (t0_wr_loc - d1) >= CSD_T0_RING_LEN) {
         csd_eq_t0_stage_r = r;
         return l;
     }
@@ -97,7 +100,7 @@ unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
     /* Keep 4 frames of pipeline slack so USB microframe bursts on tile[0]
      * (3 HP cores) cannot underrun the normal-priority EQ workers at 384 kHz. */
     if ((t0_wr_loc - t0_ord_loc) > 4u &&
-        t0_ord_loc != t0_done[0] && t0_ord_loc != t0_done[1]) {
+        t0_ord_loc != d0 && t0_ord_loc != d1) {
         unsigned rslot = t0_ord_loc & CSD_T0_RING_MASK;
         unsigned ol = (unsigned)t0_rout[rslot][0];
         csd_eq_t0_stage_r = (unsigned)t0_rout[rslot][1];
@@ -110,13 +113,52 @@ unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
     return l;
 }
 
+static volatile unsigned t0_cur_hz     = 0u;
+static volatile unsigned t0_pending_hz = 0u;
+static volatile unsigned t0_rate_dirty = 0u;
+
 void csd_eq_t0_set_rate(unsigned hz)
 {
-    (void)hz;
-    t0_k_en = 0u;
-    t0_k_taps = 1u;
-    t0_k_word[0] = 0x40000000;
-    t0_k_seq++;
+    if (hz == 0u || hz == t0_cur_hz) return;
+    /* Do NOT wipe the kernel here: notify AudioHwRemoteTile0 to reload the
+     * persisted kernel for the new sample rate from QSPI flash. */
+    t0_cur_hz = hz;
+    t0_pending_hz = hz;
+    t0_rate_dirty = 1u;
+}
+
+unsigned csd_eq_t0_poll_rate_change(void)
+{
+    if (!t0_rate_dirty) return 0u;
+    t0_rate_dirty = 0u;
+    return t0_pending_hz;
+}
+
+void csd_eq_t0_reload_from_flash(unsigned hz)
+{
+    unsigned taps = 0u;
+    if (csd_eq_flash_load(hz, &taps, (int *)t0_k_word, CSD_KERNEL_MAX_TAPS)) {
+        csd_eq_t0_coef_commit(taps);
+    } else {
+        csd_eq_t0_coef_restore();
+    }
+}
+
+void csd_eq_t0_persist_cur(void)
+{
+    unsigned hz = t0_cur_hz;
+    if (hz == 0u) hz = 48000u;
+    unsigned taps = t0_k_taps;
+    if (t0_k_en && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
+        csd_eq_flash_save(hz, taps, (const int *)t0_k_word);
+    }
+}
+
+void csd_eq_t0_erase_cur(void)
+{
+    unsigned hz = t0_cur_hz;
+    if (hz == 0u) hz = 48000u;
+    csd_eq_flash_erase(hz);
 }
 
 void csd_eq_t0_set_dsd(unsigned dsd)

@@ -96,7 +96,7 @@ unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps);
  * the fit and the margin argument. REVERT to a single number by deleting the
  * table and returning CSD_KERNEL_FIR_TAPS from csd_dsp_kernel_rate_limit(). */
 #ifndef CSD_KERNEL_FIR_TAPS
-#define CSD_KERNEL_FIR_TAPS 2048u         /* VPU filter_fir_s32 verified max @ 48k */
+#define CSD_KERNEL_FIR_TAPS 4096u         /* VPU filter_fir_s32 ceiling sweep */
 #endif
 #define CSD_KERNEL_MAX_TAPS CSD_KERNEL_FIR_TAPS
 
@@ -104,10 +104,10 @@ unsigned csd_dsp_kernel_payload_words(unsigned id, unsigned taps);
  * with -6 dB gain proof, SRC ON at 48/96/192 kHz, native at 384 kHz). Each
  * tier is measured at the FASTER member of its family, so applying it to the
  * slower one (44.1k under 48k, 352.8k under 384k) is conservative. */
-#define CSD_KERNEL_FIR_TAPS_AT_48   2048u
-#define CSD_KERNEL_FIR_TAPS_AT_96    768u
-#define CSD_KERNEL_FIR_TAPS_AT_192   192u
-#define CSD_KERNEL_FIR_TAPS_AT_384   192u
+#define CSD_KERNEL_FIR_TAPS_AT_48   4096u
+#define CSD_KERNEL_FIR_TAPS_AT_96   4096u
+#define CSD_KERNEL_FIR_TAPS_AT_192  1792u
+#define CSD_KERNEL_FIR_TAPS_AT_384   768u
 
 void csd_dsp_kernel_publish(unsigned id, unsigned taps, const int32_t *coef);
 unsigned csd_dsp_kernel_max_taps_for(unsigned id);   /* 0 = unknown target   */

@@ -937,3 +937,161 @@ unsigned csd_trim_status_word(unsigned idx)
     default: return 0u;                /* out of range: never read past */
     }
 }
+
+/* ---- Per-rate EQ kernel persistence in QSPI data partition --------------
+ * Sector-aligned per-rate slots sized to the measured max bit-perfect EQ
+ * kernel lengths (108 KB total at 0x10000..0x2AFFF inside the 1 MB partition):
+ *   44.1k / 48k / 88.2k / 96k : 4096 taps -> 20 KB (5 sectors) each
+ *   176.4k                    : 2048 taps -> 12 KB (3 sectors)
+ *   192k                      : 1792 taps ->  8 KB (2 sectors)
+ *   352.8k / 384k             :  768 taps ->  4 KB (1 sector)  each
+ * Each slot begins with a 32-byte header followed by taps * int32_t words. */
+#define EQ_FL_MAGIC      0x43534551u   /* 'CSEQ' */
+#define EQ_FL_VERSION    1u
+#define EQ_FL_HDR_BYTES  32u
+
+typedef struct {
+    unsigned rate_hz;
+    unsigned offset;
+    unsigned slot_bytes;
+    unsigned max_taps;
+} eq_fl_slot_t;
+
+static const eq_fl_slot_t eq_fl_slots[8] = {
+    {  44100u, 0x10000u, 0x5000u, 4096u }, /* 20 KB */
+    {  48000u, 0x15000u, 0x5000u, 4096u }, /* 20 KB */
+    {  88200u, 0x1A000u, 0x5000u, 4096u }, /* 20 KB */
+    {  96000u, 0x1F000u, 0x5000u, 4096u }, /* 20 KB */
+    { 176400u, 0x24000u, 0x3000u, 2048u }, /* 12 KB */
+    { 192000u, 0x27000u, 0x2000u, 1792u }, /*  8 KB */
+    { 352800u, 0x29000u, 0x1000u,  768u }, /*  4 KB */
+    { 384000u, 0x2A000u, 0x1000u,  768u }, /*  4 KB */
+};
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t rate_hz;
+    uint32_t taps;
+    uint32_t chk;
+    uint32_t rsv[3];
+} eq_fl_hdr_t;
+
+static const eq_fl_slot_t *eq_fl_find_slot(unsigned rate_hz)
+{
+    for (int i = 0; i < 8; i++)
+        if (eq_fl_slots[i].rate_hz == rate_hz) return &eq_fl_slots[i];
+    return 0;
+}
+
+static uint32_t eq_fl_checksum(const eq_fl_hdr_t *h, const int *coef, unsigned taps)
+{
+    uint32_t c = h->magic + h->version + h->rate_hz + h->taps;
+    for (unsigned i = 0u; i < taps; i++) c += (uint32_t)coef[i];
+    return c;
+}
+
+int csd_eq_flash_save(unsigned rate_hz, unsigned taps, const int *coef)
+{
+    const eq_fl_slot_t *sl = eq_fl_find_slot(rate_hz);
+    if (!sl || taps == 0u || taps > sl->max_taps || !coef) return 0;
+    if (tr_ports.qspiClkblk == 0u) return 0;
+
+    unsigned base = sl->offset;
+    unsigned total = EQ_FL_HDR_BYTES + taps * 4u;
+    if (total > sl->slot_bytes) return 0;
+
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    if (fl_getDataPartitionSize() < base + sl->slot_bytes) {
+        fl_disconnect();
+        return 0;
+    }
+
+    unsigned sec_sz = fl_getDataSectorSize(0);
+    if (sec_sz == 0u) { fl_disconnect(); return 0; }
+    unsigned first_sec = base / sec_sz;
+    unsigned n_sec = (total + sec_sz - 1u) / sec_sz;
+    for (unsigned s = 0u; s < n_sec; s++) {
+        if (fl_eraseDataSector(first_sec + s) != 0) {
+            fl_disconnect();
+            return 0;
+        }
+    }
+
+    eq_fl_hdr_t hdr;
+    hdr.magic   = EQ_FL_MAGIC;
+    hdr.version = EQ_FL_VERSION;
+    hdr.rate_hz = rate_hz;
+    hdr.taps    = taps;
+    hdr.chk     = eq_fl_checksum(&hdr, coef, taps);
+    hdr.rsv[0] = hdr.rsv[1] = hdr.rsv[2] = 0u;
+
+    /* Write header + coefficients in 4096-byte chunks. */
+    static unsigned char eq_scratch[4096];
+    int ok = 1;
+    if (fl_writeData(base, EQ_FL_HDR_BYTES, (unsigned char *)&hdr, eq_scratch) != 0)
+        ok = 0;
+    unsigned off = 0u;
+    const unsigned char *src = (const unsigned char *)coef;
+    unsigned bytes = taps * 4u;
+    while (ok && off < bytes) {
+        unsigned chunk = bytes - off;
+        if (chunk > 4096u) chunk = 4096u;
+        if (fl_writeData(base + EQ_FL_HDR_BYTES + off, chunk, (unsigned char *)(src + off), eq_scratch) != 0)
+            ok = 0;
+        off += chunk;
+    }
+    fl_disconnect();
+    return ok;
+}
+
+int csd_eq_flash_load(unsigned rate_hz, unsigned *out_taps, int *out_coef, unsigned max_taps)
+{
+    const eq_fl_slot_t *sl = eq_fl_find_slot(rate_hz);
+    if (!sl || !out_taps || !out_coef || max_taps == 0u) return 0;
+    if (tr_ports.qspiClkblk == 0u) return 0;
+
+    unsigned base = sl->offset;
+    unsigned lim = (max_taps < sl->max_taps) ? max_taps : sl->max_taps;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    if (fl_getDataPartitionSize() < base + sl->slot_bytes) {
+        fl_disconnect();
+        return 0;
+    }
+
+    eq_fl_hdr_t hdr;
+    if (fl_readData(base, EQ_FL_HDR_BYTES, (unsigned char *)&hdr) != 0) {
+        fl_disconnect();
+        return 0;
+    }
+    if (hdr.magic != EQ_FL_MAGIC || hdr.version != EQ_FL_VERSION ||
+        hdr.rate_hz != rate_hz || hdr.taps == 0u || hdr.taps > lim) {
+        fl_disconnect();
+        return 0;
+    }
+    if (fl_readData(base + EQ_FL_HDR_BYTES, hdr.taps * 4u, (unsigned char *)out_coef) != 0) {
+        fl_disconnect();
+        return 0;
+    }
+    fl_disconnect();
+
+    if (hdr.chk != eq_fl_checksum(&hdr, out_coef, hdr.taps)) return 0;
+    *out_taps = hdr.taps;
+    return 1;
+}
+
+int csd_eq_flash_erase(unsigned rate_hz)
+{
+    const eq_fl_slot_t *sl = eq_fl_find_slot(rate_hz);
+    if (!sl || tr_ports.qspiClkblk == 0u) return 0;
+    unsigned base = sl->offset;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    if (fl_getDataPartitionSize() < base + sl->slot_bytes) {
+        fl_disconnect();
+        return 0;
+    }
+    unsigned sec_sz = fl_getDataSectorSize(0);
+    int ok = (sec_sz > 0u && fl_eraseDataSector(base / sec_sz) == 0);
+    fl_disconnect();
+    return ok;
+}

@@ -607,7 +607,7 @@ void csd_fgen_task(void)
         if (csd_gen.mode == (unsigned)CSD_GEN_OFF) {
             csd_fgen_ring_set_active(0u);
             t :> now;
-            t when timerafter(now + 100000u) :> void; /* 1 ms idle sleep */
+            t when timerafter(now + 1000000u) :> void; /* 10 ms idle sleep */
             continue;
         }
 
