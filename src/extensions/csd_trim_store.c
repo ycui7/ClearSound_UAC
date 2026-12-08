@@ -1096,23 +1096,27 @@ int csd_eq_flash_load(unsigned rate_hz, unsigned *out_taps, int *out_coef, unsig
 
 int csd_eq_flash_erase(unsigned rate_hz)
 {
-    int idx = eq_fl_slot_idx(rate_hz);
-    if (idx < 0 || tr_ports.qspiClkblk == 0u) return 0;
+    int idx = (rate_hz == 0u) ? -1 : eq_fl_slot_idx(rate_hz);
+    if ((rate_hz != 0u && idx < 0) || tr_ports.qspiClkblk == 0u) return 0;
     if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
     unsigned sec_sz = fl_getDataSectorSize(0);
     if (sec_sz == 0u || fl_getDataPartitionSize() < EQ_FL_META_OFF + sec_sz) {
         fl_disconnect();
         return 0;
     }
-    eq_fl_hdr_t hdrs[8];
-    static unsigned char eq_scratch[4096];
     int ok = 0;
-    if (fl_readData(EQ_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs) == 0) {
-        hdrs[idx].magic = 0u;
-        hdrs[idx].taps  = 0u;
-        if (fl_eraseDataSector(EQ_FL_META_OFF / sec_sz) == 0 &&
-            fl_writeData(EQ_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs, eq_scratch) == 0)
-            ok = 1;
+    if (rate_hz == 0u) {
+        ok = (fl_eraseDataSector(EQ_FL_META_OFF / sec_sz) == 0);
+    } else {
+        eq_fl_hdr_t hdrs[8];
+        static unsigned char eq_scratch[4096];
+        if (fl_readData(EQ_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs) == 0) {
+            hdrs[idx].magic = 0u;
+            hdrs[idx].taps  = 0u;
+            if (fl_eraseDataSector(EQ_FL_META_OFF / sec_sz) == 0 &&
+                fl_writeData(EQ_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs, eq_scratch) == 0)
+                ok = 1;
+        }
     }
     fl_disconnect();
     return ok;

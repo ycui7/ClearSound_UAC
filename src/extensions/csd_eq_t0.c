@@ -134,8 +134,6 @@ void csd_eq_t0_reload_from_flash(unsigned hz)
     unsigned taps = 0u;
     if (csd_eq_flash_load(hz, &taps, (int *)t0_k_word, CSD_KERNEL_MAX_TAPS)) {
         csd_eq_t0_coef_commit(taps);
-    } else {
-        csd_eq_t0_coef_restore();
     }
 }
 
@@ -151,9 +149,7 @@ void csd_eq_t0_persist_cur(void)
 
 void csd_eq_t0_erase_cur(void)
 {
-    unsigned hz = t0_cur_hz;
-    if (hz == 0u) hz = 48000u;
-    csd_eq_flash_erase(hz);
+    csd_eq_flash_erase(0u);
 }
 
 void csd_eq_t0_save_rate(unsigned hz, unsigned taps)
