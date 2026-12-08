@@ -156,9 +156,9 @@ def run_fault_checks(scpi, alsa_dev, src_enabled=True):
     fs_chk = 384000 if src_enabled else 192000
     results = []
     try:
-        f1 = not test_native(scpi, alsa_dev, fs_chk, src_on=False, eq_on=True, taps=192, delay=95, gain_q30=0x20000000)[0]
+        f1 = not test_native(scpi, alsa_dev, fs_chk, src_on=False, eq_on=True, taps=64, delay=31, gain_q30=0x20000000)[0]
         results.append(("Fault 1 (-6 dB EQ gain mismatch)", f1, "CAUGHT" if f1 else "MISSED"))
-        f2 = not test_native(scpi, alsa_dev, fs_chk, src_on=False, eq_on=True, taps=192, delay=95, swap_lr=True)[0]
+        f2 = not test_native(scpi, alsa_dev, fs_chk, src_on=False, eq_on=True, taps=64, delay=31, swap_lr=True)[0]
         results.append(("Fault 2 (L/R swap)", f2, "CAUGHT" if f2 else "MISSED"))
         if src_enabled:
             f3 = not test_upsampled(scpi, alsa_dev, 192000, ratio=2, eq_on=False, taps=192, stuck_phase=True)[0]

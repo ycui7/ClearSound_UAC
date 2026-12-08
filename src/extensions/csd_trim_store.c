@@ -970,7 +970,7 @@ static const eq_fl_slot_t eq_fl_slots[8] = {
     { 176400u, 0x21000u, 0x2000u, 2048u }, /*  8 KB */
     { 192000u, 0x23000u, 0x2000u, 1792u }, /*  8 KB */
     { 352800u, 0x25000u, 0x1000u,  768u }, /*  4 KB */
-    { 384000u, 0x26000u, 0x1000u,  192u }, /*  4 KB */
+    { 384000u, 0x26000u, 0x1000u,   64u }, /*  4 KB */
 };
 
 typedef struct {
