@@ -3555,6 +3555,11 @@ SCPI_FPTR_CMD csd_v2_i2c_write(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_reg_read(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_reg_write(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_state_q(scpi_t *c);
+SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_clear(scpi_t *c);
+SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_add(scpi_t *c);
+SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_phase(scpi_t *c);
+SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_length(scpi_t *c);
+SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_apply(scpi_t *c);
 
 /* Agilent 33220A-compatible FGEN SCPI callbacks (csd_scpi_33220a.c) */
 int csd_33220a_out_set(scpi_t *c);
@@ -3865,6 +3870,11 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "EQ:KERnel:READ?",         .callback = coef_chunk_q },
     { .pattern = "EQ:KERnel:FORMat?",       .callback = coef_format_q },
     { .pattern = "EQ:KERnel:MAX?",          .callback = coef_max_q },
+    { .pattern = "EQ:FILTer:CLEar",         .callback = csd_scpi_eq_filt_clear },
+    { .pattern = "EQ:FILTer:ADD",           .callback = csd_scpi_eq_filt_add },
+    { .pattern = "EQ:FILTer:PHASe",         .callback = csd_scpi_eq_filt_phase },
+    { .pattern = "EQ:FILTer:LENGth",        .callback = csd_scpi_eq_filt_length },
+    { .pattern = "EQ:FILTer:APPLy",         .callback = csd_scpi_eq_filt_apply },
     { .pattern = "EQ:KERnel:DEFault",       .callback = coef_default },
 
     { .pattern = "MIX:GAIN:USB",            .callback = mixer_gain_host },

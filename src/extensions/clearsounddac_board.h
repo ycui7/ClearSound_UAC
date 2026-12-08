@@ -107,7 +107,12 @@ typedef enum
     AUDIOHW_CMD_XTALK_SET,
     AUDIOHW_CMD_EQ_CHUNK,
     AUDIOHW_CMD_EQ_RESTORE,
-    AUDIOHW_CMD_EQ_SET_EN
+    AUDIOHW_CMD_EQ_SET_EN,
+    AUDIOHW_CMD_EQ_GEN_CLEAR,
+    AUDIOHW_CMD_EQ_GEN_PREAMP,
+    AUDIOHW_CMD_EQ_GEN_BAND,
+    AUDIOHW_CMD_EQ_GEN_OPTS,
+    AUDIOHW_CMD_EQ_GEN_APPLY
 } audioHwCmd_t;
 
 /** Starts an I2C master server task. Must be started *before* the tile[1] csd_AudioHwInit calls. 

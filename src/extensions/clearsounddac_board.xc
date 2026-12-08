@@ -12,6 +12,7 @@ extern "C" {
 #include "es9219q.h"
 #include "clearsounddac_board.h"
 #include "csd_eq_t0.h"
+#include "csd_eq_gen.h"
 #include "csd_version.h"
 #include "csd_identity.h"     /* AUDIOHW_CMD_IDENTITY server: identity accessors */
 #include "button_debounce.h"
@@ -1152,6 +1153,46 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     c[i] :> en;
                     csd_eq_t0_set_en(en);
                     c[i] <: 1u;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_GEN_CLEAR)
+                {
+                    csd_eq_gen_clear();
+                    c[i] <: 1u;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_GEN_PREAMP)
+                {
+                    int mdb = 0;
+                    c[i] :> mdb;
+                    csd_eq_gen_set_preamp_milli(mdb);
+                    c[i] <: 1u;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_GEN_BAND)
+                {
+                    unsigned idx = 0u, en = 0u, type = 0u, fc_mhz = 0u, q_milli = 0u;
+                    int gain_mdb = 0;
+                    c[i] :> idx;
+                    c[i] :> en;
+                    c[i] :> type;
+                    c[i] :> fc_mhz;
+                    c[i] :> gain_mdb;
+                    c[i] :> q_milli;
+                    csd_eq_gen_set_band(idx, en, type, fc_mhz, gain_mdb, q_milli);
+                    c[i] <: 1u;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_GEN_OPTS)
+                {
+                    unsigned phase_lin = 0u, req_taps = 0u;
+                    c[i] :> phase_lin;
+                    c[i] :> req_taps;
+                    csd_eq_gen_set_opts(phase_lin, req_taps);
+                    c[i] <: 1u;
+                }
+                else if (cmd == AUDIOHW_CMD_EQ_GEN_APPLY)
+                {
+                    int fs_hz = 0;
+                    c[i] :> fs_hz;
+                    c[i] <: 1u; /* ACK before synthesis/flash write to avoid SCPI timeout */
+                    (void)csd_eq_gen_apply(fs_hz);
                 }
                 else if (cmd == AUDIOHW_CMD_UPS_SET)
                 {

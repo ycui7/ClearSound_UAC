@@ -156,6 +156,16 @@ void csd_eq_t0_erase_cur(void)
     csd_eq_flash_erase(hz);
 }
 
+void csd_eq_t0_save_rate(unsigned hz, unsigned taps)
+{
+    if (taps == 0u || taps > CSD_KERNEL_MAX_TAPS) return;
+    csd_eq_flash_save(hz, taps, (const int *)t0_k_word);
+    unsigned cur = t0_cur_hz ? t0_cur_hz : 48000u;
+    if (hz == cur) {
+        csd_eq_t0_coef_commit(taps);
+    }
+}
+
 void csd_eq_t0_set_dsd(unsigned dsd)
 {
     t0_dsd = dsd ? 1u : 0u;

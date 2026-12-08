@@ -19,6 +19,7 @@ unsigned csd_eq_t0_poll_rate_change(void);
 void csd_eq_t0_reload_from_flash(unsigned hz);
 void csd_eq_t0_persist_cur(void);
 void csd_eq_t0_erase_cur(void);
+void csd_eq_t0_save_rate(unsigned hz, unsigned taps);
 void csd_eq_t0_set_dsd(unsigned dsd);
 
 void csd_eq_t0_coef_write(unsigned idx, int val);

@@ -161,4 +161,12 @@ int csd_diag_reg_write(unsigned reg, unsigned val);
 void     csd_diag_reglog_clear(void);
 unsigned csd_diag_reglog_get(unsigned idx, unsigned *reg, unsigned *val);
 
+/* Equalizer APO on-device FIR generator proxy (tile[1] -> tile[0]). */
+void csd_diag_eq_gen_clear(void);
+void csd_diag_eq_gen_preamp(int gain_mdb);
+void csd_diag_eq_gen_band(unsigned idx, unsigned en, unsigned type,
+                          unsigned fc_mhz, int gain_mdb, unsigned q_milli);
+void csd_diag_eq_gen_opts(unsigned phase_lin, unsigned req_taps);
+void csd_diag_eq_gen_apply(int fs_hz);
+
 #endif /* __csd_diag_h__ */

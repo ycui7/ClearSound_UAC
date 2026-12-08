@@ -500,3 +500,59 @@ void csd_diag_eq_set_en(unsigned en)
         uc_audiohw_diag :> ack;
     }
 }
+
+void csd_diag_eq_gen_clear(void)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_GEN_CLEAR;
+        uc_audiohw_diag :> ack;
+    }
+}
+
+void csd_diag_eq_gen_preamp(int gain_mdb)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_GEN_PREAMP;
+        uc_audiohw_diag <: gain_mdb;
+        uc_audiohw_diag :> ack;
+    }
+}
+
+void csd_diag_eq_gen_band(unsigned idx, unsigned en, unsigned type,
+                          unsigned fc_mhz, int gain_mdb, unsigned q_milli)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_GEN_BAND;
+        uc_audiohw_diag <: idx;
+        uc_audiohw_diag <: en;
+        uc_audiohw_diag <: type;
+        uc_audiohw_diag <: fc_mhz;
+        uc_audiohw_diag <: gain_mdb;
+        uc_audiohw_diag <: q_milli;
+        uc_audiohw_diag :> ack;
+    }
+}
+
+void csd_diag_eq_gen_opts(unsigned phase_lin, unsigned req_taps)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_GEN_OPTS;
+        uc_audiohw_diag <: phase_lin;
+        uc_audiohw_diag <: req_taps;
+        uc_audiohw_diag :> ack;
+    }
+}
+
+void csd_diag_eq_gen_apply(int fs_hz)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_EQ_GEN_APPLY;
+        uc_audiohw_diag <: fs_hz;
+        uc_audiohw_diag :> ack;
+    }
+}
