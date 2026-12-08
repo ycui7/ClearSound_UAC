@@ -16,7 +16,7 @@ static int eq_is_sp(char c)  { return c == ' ' || c == '\t' || c == '\r' || c ==
 static int eq_is_dig(char c) { return c >= '0' && c <= '9'; }
 static char eq_to_lo(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
-static int eq_ieq(const char *a, const char *b)
+static __attribute__((noinline)) int eq_ieq(const char *a, const char *b)
 {
     while (*a && *b) {
         if (eq_to_lo(*a) != eq_to_lo(*b)) return 0;
@@ -35,7 +35,7 @@ static int eq_is_valid_fs(int fs)
     return 0;
 }
 
-static unsigned eq_parse_type(const char *tok)
+static __attribute__((noinline)) unsigned eq_parse_type(const char *tok)
 {
     if (eq_ieq(tok, "PK") || eq_ieq(tok, "PEQ") || eq_ieq(tok, "PEAK")) return CSD_EQ_FTYPE_PK;
     if (eq_ieq(tok, "LP") || eq_ieq(tok, "LPQ") || eq_ieq(tok, "LPAS")) return CSD_EQ_FTYPE_LP;
@@ -71,7 +71,7 @@ scpi_result_t csd_scpi_eq_filt_clear(scpi_t *ctx)
     return SCPI_RES_OK;
 }
 
-static int eq_parse_milli(const char *s)
+static __attribute__((noinline)) int eq_parse_milli(const char *s)
 {
     int neg = 0;
     if (*s == '-') { neg = 1; s++; }
