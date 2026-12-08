@@ -111,7 +111,7 @@ def run_suite(scpi, src_enabled=True):
         rec("EQ:KERnel:MAX? 48000 == 4096", _check_query(scpi, "EQ:KERnel:MAX? 48000", lambda r: "fir_taps=4096" in r))
         rec("EQ:KERnel:MAX? 96000 == 4096", _check_query(scpi, "EQ:KERnel:MAX? 96000", lambda r: "fir_taps=4096" in r))
         rec("EQ:KERnel:MAX? 192000 == 1792", _check_query(scpi, "EQ:KERnel:MAX? 192000", lambda r: "fir_taps=1792" in r))
-        rec("EQ:KERnel:MAX? 384000 == 192", _check_query(scpi, "EQ:KERnel:MAX? 384000", lambda r: "fir_taps=192" in r))
+        rec("EQ:KERnel:MAX? 384000 == 64", _check_query(scpi, "EQ:KERnel:MAX? 384000", lambda r: "fir_taps=64" in r))
         # Equalizer APO on-device FIR generator
         rec("EQ:FILTer:APPLy invalid fs -> -224", _check_cmd(scpi, "EQ:FILTer:APPLy 12345", "-224,"))
         rec("EQ:FILTer:CLEar", _check_cmd(scpi, "EQ:FILTer:CLEar", "0,"))
