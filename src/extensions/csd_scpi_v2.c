@@ -93,10 +93,18 @@ static int v2_src_set(scpi_t *c)
     return SCPI_RES_OK;
 }
 
+static unsigned v2_src_eff_out_hz(unsigned in_hz)
+{
+    if (!csd_src_armed()) return in_hz;
+    const unsigned o = csd_src_diag_out_hz();
+    return o ? o : in_hz;
+}
+
 static int v2_src_q(scpi_t *c)
 {
     char b[96];
-    const unsigned in_hz = csd_src_diag_in_hz(), out_hz = csd_src_diag_out_hz();
+    const unsigned in_hz = csd_src_diag_in_hz();
+    const unsigned out_hz = v2_src_eff_out_hz(in_hz);
     const unsigned ratio = (in_hz && out_hz) ? (out_hz / in_hz) : 1u;
     int n = snprintf(b, sizeof b, "%u,%u,%u,%u,%u,%u,%u",
                      csd_src_armed() ? 1u : 0u,
@@ -110,13 +118,15 @@ static int v2_src_q(scpi_t *c)
 
 static int v2_src_ratio_q(scpi_t *c)
 {
-    const unsigned in_hz = csd_src_diag_in_hz(), out_hz = csd_src_diag_out_hz();
+    const unsigned in_hz = csd_src_diag_in_hz();
+    const unsigned out_hz = v2_src_eff_out_hz(in_hz);
     return v2_outf(c, "%u,%u", (in_hz && out_hz) ? (out_hz / in_hz) : 1u, 0u);
 }
 
 static int v2_src_wirer_q(scpi_t *c)
 {
-    return v2_outf(c, "%u,%u", csd_src_diag_in_hz(), csd_src_diag_out_hz());
+    const unsigned in_hz = csd_src_diag_in_hz();
+    return v2_outf(c, "%u,%u", in_hz, v2_src_eff_out_hz(in_hz));
 }
 
 static int v2_src_lat_q(scpi_t *c)
