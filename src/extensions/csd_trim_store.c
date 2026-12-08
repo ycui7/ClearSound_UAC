@@ -1121,3 +1121,224 @@ int csd_eq_flash_erase(unsigned rate_hz)
     fl_disconnect();
     return ok;
 }
+
+/* ---- Persistent DSP state (EQ/SRC enable) at 0x27000 (4 KB sector) ---- */
+#define DSP_FL_STATE_OFF  0x27000u
+#define DSP_FL_MAGIC      0x43534453u   /* 'CSDS' */
+#define DSP_FL_VERSION    1u
+
+typedef struct {
+    unsigned magic;
+    unsigned version;
+    unsigned eq_en;
+    unsigned src_en;
+    unsigned chk;
+    unsigned rsv[3];
+} dsp_fl_state_t;
+
+static unsigned dsp_fl_chk(const dsp_fl_state_t *s)
+{
+    unsigned h = s->magic ^ (s->version * 2654435761u) ^ (s->eq_en * 2246822519u) ^ (s->src_en * 3266489917u);
+    return h ^ (h >> 16);
+}
+
+int csd_dsp_state_flash_save(unsigned eq_en, unsigned src_en)
+{
+    if (tr_ports.qspiClkblk == 0u) return 0;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    unsigned sec_sz = fl_getDataSectorSize(0);
+    if (sec_sz == 0u || fl_getDataPartitionSize() < DSP_FL_STATE_OFF + sec_sz) {
+        fl_disconnect();
+        return 0;
+    }
+    dsp_fl_state_t st;
+    st.magic   = DSP_FL_MAGIC;
+    st.version = DSP_FL_VERSION;
+    st.eq_en   = eq_en ? 1u : 0u;
+    st.src_en  = src_en ? 1u : 0u;
+    st.chk     = dsp_fl_chk(&st);
+    st.rsv[0] = st.rsv[1] = st.rsv[2] = 0u;
+    static unsigned char st_scratch[4096];
+    int ok = (fl_eraseDataSector(DSP_FL_STATE_OFF / sec_sz) == 0 &&
+              fl_writeData(DSP_FL_STATE_OFF, sizeof st, (unsigned char *)&st, st_scratch) == 0);
+    fl_disconnect();
+    return ok;
+}
+
+unsigned csd_dsp_state_flash_load(void)
+{
+    if (tr_ports.qspiClkblk == 0u) return 0u;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0u; }
+    if (fl_getDataPartitionSize() < DSP_FL_STATE_OFF + sizeof(dsp_fl_state_t)) {
+        fl_disconnect();
+        return 0u;
+    }
+    dsp_fl_state_t st;
+    int rc = fl_readData(DSP_FL_STATE_OFF, sizeof st, (unsigned char *)&st);
+    fl_disconnect();
+    if (rc != 0 || st.magic != DSP_FL_MAGIC || st.version != DSP_FL_VERSION ||
+        st.chk != dsp_fl_chk(&st)) {
+        return 0u;
+    }
+    return 0x100u | (st.eq_en ? 1u : 0u) | (st.src_en ? 2u : 0u);
+}
+
+int csd_dsp_state_flash_erase(void)
+{
+    if (tr_ports.qspiClkblk == 0u) return 0;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    unsigned sec_sz = fl_getDataSectorSize(0);
+    if (sec_sz == 0u || fl_getDataPartitionSize() < DSP_FL_STATE_OFF + sec_sz) {
+        fl_disconnect();
+        return 0;
+    }
+    int ok = (fl_eraseDataSector(DSP_FL_STATE_OFF / sec_sz) == 0);
+    fl_disconnect();
+    return ok;
+}
+
+/* ---- Per-rate SRC kernel persistence in QSPI data partition -------------
+ * Separate 4 KB metadata sector + 8 x 16 KB sector-aligned slots
+ * (132 KB total at 0x28000..0x48FFF inside the 1 MB data partition):
+ *   0x28000 ( 4 KB): metadata sector holding src_fl_hdr_t[8] (256 B)
+ *   0x29000..0x48FFF (8 x 16 KB): 44.1k..384k (up to 4096 words each) */
+#define SRC_FL_META_OFF   0x28000u
+#define SRC_FL_DATA_OFF   0x29000u
+#define SRC_FL_SLOT_BYTES 0x4000u
+#define SRC_FL_MAX_WORDS  4096u
+#define SRC_FL_MAGIC      0x43535352u   /* 'CSSR' */
+#define SRC_FL_VERSION    1u
+#define SRC_FL_HDR_BYTES  32u
+
+typedef struct {
+    unsigned magic;
+    unsigned version;
+    unsigned rate_hz;
+    unsigned taps;
+    unsigned phases;
+    unsigned chk;
+    unsigned rsv[2];
+} src_fl_hdr_t;
+
+static unsigned src_fl_checksum(const src_fl_hdr_t *h, const int *coef, unsigned words)
+{
+    unsigned c = h->magic ^ h->version ^ h->rate_hz ^ h->taps ^ (h->phases * 2654435761u);
+    for (unsigned i = 0u; i < words; i++) {
+        c = ((c << 5) | (c >> 27)) ^ (unsigned)coef[i];
+    }
+    return c;
+}
+
+int csd_src_flash_save(unsigned rate_hz, unsigned taps, unsigned phases, const int *coef)
+{
+    int idx = eq_fl_slot_idx(rate_hz);
+    unsigned words = taps * phases;
+    if (idx < 0 || !coef || words == 0u || words > SRC_FL_MAX_WORDS) return 0;
+    if (tr_ports.qspiClkblk == 0u) return 0;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    unsigned sec_sz = fl_getDataSectorSize(0);
+    unsigned slot_off = SRC_FL_DATA_OFF + (unsigned)idx * SRC_FL_SLOT_BYTES;
+    if (sec_sz == 0u || fl_getDataPartitionSize() < slot_off + SRC_FL_SLOT_BYTES) {
+        fl_disconnect();
+        return 0;
+    }
+    unsigned bytes = words * 4u;
+    unsigned nsec = (bytes + sec_sz - 1u) / sec_sz;
+    unsigned first_sec = slot_off / sec_sz;
+    for (unsigned s = 0u; s < nsec; s++) {
+        if (fl_eraseDataSector(first_sec + s) != 0) { fl_disconnect(); return 0; }
+    }
+    static unsigned char src_scratch[4096];
+    int ok = 1;
+    unsigned off = 0u;
+    const unsigned char *p = (const unsigned char *)coef;
+    while (ok && off < bytes) {
+        unsigned chunk = bytes - off;
+        if (chunk > 4096u) chunk = 4096u;
+        if (fl_writeData(slot_off + off, chunk, (unsigned char *)(p + off), src_scratch) != 0)
+            ok = 0;
+        off += chunk;
+    }
+    if (ok) {
+        src_fl_hdr_t hdrs[8];
+        if (fl_readData(SRC_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs) != 0) {
+            ok = 0;
+        } else {
+            hdrs[idx].magic   = SRC_FL_MAGIC;
+            hdrs[idx].version = SRC_FL_VERSION;
+            hdrs[idx].rate_hz = rate_hz;
+            hdrs[idx].taps    = taps;
+            hdrs[idx].phases  = phases;
+            hdrs[idx].chk     = src_fl_checksum(&hdrs[idx], coef, words);
+            hdrs[idx].rsv[0] = hdrs[idx].rsv[1] = 0u;
+            if (fl_eraseDataSector(SRC_FL_META_OFF / sec_sz) != 0 ||
+                fl_writeData(SRC_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs, src_scratch) != 0)
+                ok = 0;
+        }
+    }
+    fl_disconnect();
+    return ok;
+}
+
+int csd_src_flash_load(unsigned rate_hz, unsigned *out_taps, unsigned *out_phases,
+                       int *out_coef, unsigned max_words)
+{
+    int idx = eq_fl_slot_idx(rate_hz);
+    if (idx < 0 || !out_taps || !out_phases || !out_coef || max_words == 0u) return 0;
+    if (tr_ports.qspiClkblk == 0u) return 0;
+    unsigned slot_off = SRC_FL_DATA_OFF + (unsigned)idx * SRC_FL_SLOT_BYTES;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    if (fl_getDataPartitionSize() < slot_off + SRC_FL_SLOT_BYTES) {
+        fl_disconnect();
+        return 0;
+    }
+    src_fl_hdr_t hdr;
+    if (fl_readData(SRC_FL_META_OFF + (unsigned)idx * SRC_FL_HDR_BYTES,
+                    SRC_FL_HDR_BYTES, (unsigned char *)&hdr) != 0) {
+        fl_disconnect();
+        return 0;
+    }
+    unsigned words = hdr.taps * hdr.phases;
+    if (hdr.magic != SRC_FL_MAGIC || hdr.version != SRC_FL_VERSION ||
+        hdr.rate_hz != rate_hz || words == 0u || words > max_words || words > SRC_FL_MAX_WORDS) {
+        fl_disconnect();
+        return 0;
+    }
+    if (fl_readData(slot_off, words * 4u, (unsigned char *)out_coef) != 0) {
+        fl_disconnect();
+        return 0;
+    }
+    fl_disconnect();
+    if (hdr.chk != src_fl_checksum(&hdr, out_coef, words)) return 0;
+    *out_taps = hdr.taps;
+    *out_phases = hdr.phases;
+    return 1;
+}
+
+int csd_src_flash_erase(unsigned rate_hz)
+{
+    int idx = (rate_hz == 0u) ? -1 : eq_fl_slot_idx(rate_hz);
+    if ((rate_hz != 0u && idx < 0) || tr_ports.qspiClkblk == 0u) return 0;
+    if (fl_connect(&tr_ports) != 0) { fl_disconnect(); return 0; }
+    unsigned sec_sz = fl_getDataSectorSize(0);
+    if (sec_sz == 0u || fl_getDataPartitionSize() < SRC_FL_META_OFF + sec_sz) {
+        fl_disconnect();
+        return 0;
+    }
+    int ok = 0;
+    if (rate_hz == 0u) {
+        ok = (fl_eraseDataSector(SRC_FL_META_OFF / sec_sz) == 0);
+    } else {
+        src_fl_hdr_t hdrs[8];
+        static unsigned char src_scratch[4096];
+        if (fl_readData(SRC_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs) == 0) {
+            hdrs[idx].magic = 0u;
+            hdrs[idx].taps  = 0u;
+            if (fl_eraseDataSector(SRC_FL_META_OFF / sec_sz) == 0 &&
+                fl_writeData(SRC_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs, src_scratch) == 0)
+                ok = 1;
+        }
+    }
+    fl_disconnect();
+    return ok;
+}

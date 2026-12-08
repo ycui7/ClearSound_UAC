@@ -556,3 +556,33 @@ void csd_diag_eq_gen_apply(int fs_hz)
         uc_audiohw_diag :> ack;
     }
 }
+
+void csd_diag_dsp_state_save(unsigned eq_en, unsigned src_en)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_DSP_STATE_SAVE;
+        uc_audiohw_diag <: eq_en;
+        uc_audiohw_diag <: src_en;
+        uc_audiohw_diag :> ack;
+    }
+}
+
+unsigned csd_diag_dsp_state_load(void)
+{
+    unsigned st = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_DSP_STATE_LOAD;
+        uc_audiohw_diag :> st;
+    }
+    return st;
+}
+
+void csd_diag_dsp_state_reset(void)
+{
+    unsigned ack = 0u;
+    unsafe {
+        uc_audiohw_diag <: (unsigned) AUDIOHW_CMD_DSP_STATE_RESET;
+        uc_audiohw_diag :> ack;
+    }
+}

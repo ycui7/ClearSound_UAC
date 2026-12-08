@@ -295,6 +295,7 @@ void csd_ctrl_task(
          * es9219 register setup, not audio-path math). */
         csd_mb_put_trim(trim_packed);
     }
+    csd_v2_boot_load_dsp_state();
 
 #ifdef CSD_IDLE_POWER
     timer pw_t;

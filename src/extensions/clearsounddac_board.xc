@@ -1137,9 +1137,6 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                         csd_eq_t0_coef_commit(taps);
                     }
                     c[i] <: 1u;
-                    if (off + cnt >= taps) {
-                        csd_eq_t0_persist_cur();
-                    }
                 }
                 else if (cmd == AUDIOHW_CMD_EQ_RESTORE)
                 {
@@ -1193,6 +1190,27 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     c[i] :> fs_hz;
                     c[i] <: 1u; /* ACK before synthesis/flash write to avoid SCPI timeout */
                     (void)csd_eq_gen_apply(fs_hz);
+                }
+                else if (cmd == AUDIOHW_CMD_DSP_STATE_SAVE)
+                {
+                    unsigned eq_en = 0u, src_en = 0u;
+                    c[i] :> eq_en;
+                    c[i] :> src_en;
+                    c[i] <: 1u; /* ACK before flash write to avoid SCPI timeout */
+                    (void)csd_dsp_state_flash_save(eq_en, src_en);
+                    csd_eq_t0_persist_cur();
+                }
+                else if (cmd == AUDIOHW_CMD_DSP_STATE_LOAD)
+                {
+                    unsigned st = csd_dsp_state_flash_load();
+                    c[i] <: st;
+                }
+                else if (cmd == AUDIOHW_CMD_DSP_STATE_RESET)
+                {
+                    c[i] <: 1u; /* ACK before flash erase */
+                    (void)csd_dsp_state_flash_erase();
+                    (void)csd_eq_flash_erase(0u);
+                    (void)csd_src_flash_erase(0u);
                 }
                 else if (cmd == AUDIOHW_CMD_UPS_SET)
                 {

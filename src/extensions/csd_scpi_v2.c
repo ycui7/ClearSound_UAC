@@ -87,7 +87,7 @@ static int v2_src_set(scpi_t *c)
      * through the new tree armed nothing: STATe? kept reporting armed=0,
      * blocks stayed 0, and the DAC played the host stream as passthrough. That
      * is the whole regression the v2 command work introduced. */
-    (void)csd_diag_src_set(on, 1u, &ap, &sf, &rf);
+    (void)csd_diag_src_set(on, 0u, &ap, &sf, &rf);
     csd_src_set_want(on);          /* intent -> audio path  (was missing) */
     csd_src_set_enabled(ap);       /* mirror what the codec accepted */
     return SCPI_RES_OK;
@@ -466,3 +466,50 @@ SCPI_FPTR_CMD csd_v2_adc_state_q(scpi_t *c)
     /* ADC block is a documented placeholder: present, and honestly zero. */
     return v2_outf(c, "%u,%u", 0u, 0u);
 }
+
+static int v2_syst_save(scpi_t *c)
+{
+    (void)c;
+    unsigned eq_en  = csd_dsp_get_eq_en() ? 1u : 0u;
+    unsigned src_en = csd_src_get_want() ? 1u : 0u;
+    csd_diag_dsp_state_save(eq_en, src_en);
+    return SCPI_RES_OK;
+}
+
+static int v2_syst_save_q(scpi_t *c)
+{
+    unsigned st = csd_diag_dsp_state_load();
+    char b[24];
+    int n = snprintf(b, sizeof b, "%u,%u,%u",
+                     st & 1u, (st >> 1) & 1u, (st >> 8) & 1u);
+    if (n <= 0) return SCPI_RES_ERR;
+    SCPI_ResultCharacters(c, b, (unsigned)n);
+    return SCPI_RES_OK;
+}
+
+static int v2_syst_reset(scpi_t *c)
+{
+    (void)c;
+    csd_diag_dsp_state_reset();
+    return SCPI_RES_OK;
+}
+
+void csd_v2_boot_load_dsp_state(void)
+{
+    unsigned st = csd_diag_dsp_state_load();
+    unsigned eq_en  = (st & 0x100u) ? (st & 1u) : 0u;
+    unsigned src_en = (st & 0x100u) ? ((st >> 1) & 1u) : 0u;
+    extern void csd_diag_eq_set_en(unsigned en);
+    csd_dsp_set_eq_en(eq_en);
+    csd_dsp_set_preset(eq_en ? 2u : 0u);
+    if (!eq_en) csd_dsp_bq_coef_restore();
+    csd_diag_eq_set_en(eq_en);
+    uint32_t ap = 0u, sf = 0u, rf = 0u;
+    (void)csd_diag_src_set(src_en, 0u, &ap, &sf, &rf);
+    csd_src_set_want(src_en);
+    csd_src_set_enabled(ap);
+}
+
+SCPI_FPTR_CMD csd_v2_syst_save(scpi_t *c)   { return v2_syst_save(c); }
+SCPI_FPTR_CMD csd_v2_syst_save_q(scpi_t *c) { return v2_syst_save_q(c); }
+SCPI_FPTR_CMD csd_v2_syst_reset(scpi_t *c)  { return v2_syst_reset(c); }

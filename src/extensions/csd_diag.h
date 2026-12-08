@@ -169,4 +169,10 @@ void csd_diag_eq_gen_band(unsigned idx, unsigned en, unsigned type,
 void csd_diag_eq_gen_opts(unsigned phase_lin, unsigned req_taps);
 void csd_diag_eq_gen_apply(int fs_hz);
 
+/* Persistent DSP state (EQ/SRC) save/load/reset proxy (tile[1] -> tile[0]). */
+void     csd_diag_dsp_state_save(unsigned eq_en, unsigned src_en);
+unsigned csd_diag_dsp_state_load(void);
+void     csd_diag_dsp_state_reset(void);
+void     csd_v2_boot_load_dsp_state(void);
+
 #endif /* __csd_diag_h__ */

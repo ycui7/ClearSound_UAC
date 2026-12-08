@@ -126,10 +126,23 @@ int csd_trim_save_now(void);
 void csd_trim_reset_defaults(void);
 
 /* Per-rate EQ kernel persistence in QSPI flash data partition (tile[0] only).
- * 8 slots (44.1k..384k) at offset 0x10000 + slot*0x4000 (16 KB each). */
+ * Separate 4 KB metadata sector (0x10000) + tightly packed 4 KB-aligned slots. */
 int csd_eq_flash_save(unsigned rate_hz, unsigned taps, const int *coef);
 int csd_eq_flash_load(unsigned rate_hz, unsigned *out_taps, int *out_coef, unsigned max_taps);
 int csd_eq_flash_erase(unsigned rate_hz);
+
+/* Persistent DSP state (EQ/SRC enable) at 0x27000 (4 KB sector, tile[0] only).
+ * load() returns packed bits: bit 0 = eq_en, bit 1 = src_en, bit 8 = valid. */
+int      csd_dsp_state_flash_save(unsigned eq_en, unsigned src_en);
+unsigned csd_dsp_state_flash_load(void);
+int      csd_dsp_state_flash_erase(void);
+
+/* Per-rate SRC kernel persistence in QSPI flash data partition (tile[0] only).
+ * Metadata sector (0x28000, 4 KB) + 8 x 16 KB slots (0x29000..0x48FFF). */
+int csd_src_flash_save(unsigned rate_hz, unsigned taps, unsigned phases, const int *coef);
+int csd_src_flash_load(unsigned rate_hz, unsigned *out_taps, unsigned *out_phases,
+                       int *out_coef, unsigned max_words);
+int csd_src_flash_erase(unsigned rate_hz);
 
 #ifdef __cplusplus
 }

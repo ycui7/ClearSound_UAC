@@ -112,7 +112,10 @@ typedef enum
     AUDIOHW_CMD_EQ_GEN_PREAMP,
     AUDIOHW_CMD_EQ_GEN_BAND,
     AUDIOHW_CMD_EQ_GEN_OPTS,
-    AUDIOHW_CMD_EQ_GEN_APPLY
+    AUDIOHW_CMD_EQ_GEN_APPLY,
+    AUDIOHW_CMD_DSP_STATE_SAVE,
+    AUDIOHW_CMD_DSP_STATE_LOAD,
+    AUDIOHW_CMD_DSP_STATE_RESET
 } audioHwCmd_t;
 
 /** Starts an I2C master server task. Must be started *before* the tile[1] csd_AudioHwInit calls. 

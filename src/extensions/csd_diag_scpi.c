@@ -3555,6 +3555,9 @@ SCPI_FPTR_CMD csd_v2_i2c_write(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_reg_read(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_reg_write(scpi_t *c);
 SCPI_FPTR_CMD csd_v2_adc_state_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_syst_save(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_syst_save_q(scpi_t *c);
+SCPI_FPTR_CMD csd_v2_syst_reset(scpi_t *c);
 SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_clear(scpi_t *c);
 SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_add(scpi_t *c);
 SCPI_FPTR_CMD scpi_result_t csd_scpi_eq_filt_phase(scpi_t *c);
@@ -3669,6 +3672,9 @@ static const scpi_command_t csd_commands[] = {
     { .pattern = "SYSTem:ERRor[:NEXT]?", .callback = SCPI_SystemErrorNextQ  },
     { .pattern = "SYSTem:ERRor:COUNt?",  .callback = SCPI_SystemErrorCountQ },
     { .pattern = "SYSTem:VERSion?",      .callback = SCPI_SystemVersionQ    },
+    { .pattern = "SYSTem:SAVe",          .callback = csd_v2_syst_save       },
+    { .pattern = "SYSTem:SAVe?",         .callback = csd_v2_syst_save_q     },
+    { .pattern = "SYSTem:RESet",         .callback = csd_v2_syst_reset      },
 
     /* DSP preset: separate entries for the query and the set halves. Verified
      * necessary -- a bare pattern does NOT match the '?' form (see
