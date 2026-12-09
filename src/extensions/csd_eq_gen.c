@@ -319,6 +319,27 @@ static inline int32_t sat_i32(int64_t v)
     return (int32_t)v;
 }
 
+/* Convert Q30 linear magnitude (1.0 = Q30) to compensating volume offset in
+ * 8.8 dB: db8 = round(-20 * log10(mag / Q30) * 256), clamped to [-24, +24] dB. */
+static int q30_mag_to_comp_db8(int64_t mag)
+{
+    if (mag <= 1024) return 24 * 256;
+    int exp2 = 0;
+    while (mag >= (Q30 << 1)) { mag >>= 1; exp2++; }
+    while (mag < Q30)         { mag <<= 1; exp2--; }
+    /* f = (mag - Q30) in [0, Q30); log2(1+f) via 3-term minimax in Q16. */
+    int64_t f = (mag - Q30) >> 14; /* Q16 in [0, 65536) */
+    int64_t f2 = (f * f) >> 16;
+    int64_t f3 = (f2 * f) >> 16;
+    int64_t frac = ((94548LL * f - 47274LL * f2 + 23637LL * f3) >> 16); /* Q16 */
+    int64_t log2_q16 = ((int64_t)exp2 << 16) + frac;
+    /* -20 * log10(2) * 256 = -1541.2736 -> -1541 */
+    int db8 = (int)((-1541LL * log2_q16 + (log2_q16 < 0 ? -32768LL : 32768LL)) >> 16);
+    if (db8 >  24 * 256) db8 =  24 * 256;
+    if (db8 < -24 * 256) db8 = -24 * 256;
+    return db8;
+}
+
 static void synth_for_fs(unsigned hz)
 {
     unsigned lim = max_taps_for_fs(hz);
@@ -332,12 +353,18 @@ static void synth_for_fs(unsigned hz)
     }
 
     int64_t pre = q30_db_to_lin(g_preamp_mdb, 20); /* Q30 */
+    int64_t w1k = ((PI_Q30 << 1) * 1000LL) / (int64_t)hz; /* 2*pi*1000/fs in Q30 */
+    int64_t re1k = 0, im1k = 0;
 
     if (!g_phase_lin) {
         for (unsigned n = 0u; n < taps; n++) {
             int64_t x = (n == 0u) ? pre : 0;
             for (unsigned k = 0u; k < nsec; k++) x = bq_step(&secs[k], x);
-            csd_eq_t0_coef_write(n, sat_i32(x));
+            int32_t qi = sat_i32(x);
+            csd_eq_t0_coef_write(n, qi);
+            int64_t ang = (w1k * (int64_t)n) % (PI_Q30 << 1);
+            re1k += q30_mul(qi, q30_cos(ang));
+            im1k += q30_mul(qi, q30_sin(ang));
         }
     } else {
         unsigned half = taps / 2u;
@@ -351,9 +378,15 @@ static void synth_for_fs(unsigned hz)
             int32_t qi = sat_i32(v);
             csd_eq_t0_coef_write(half + n, qi);
             if (n > 0u && half >= n) csd_eq_t0_coef_write(half - n, qi);
+            int64_t ang = (w1k * (int64_t)n) % (PI_Q30 << 1);
+            int64_t term = q30_mul(qi, q30_cos(ang));
+            re1k += (n == 0u) ? term : (term << 1);
         }
     }
 
+    int64_t mag1k = g_phase_lin ? (re1k < 0 ? -re1k : re1k)
+                                : q30_sqrt(q30_mul(re1k, re1k) + q30_mul(im1k, im1k));
+    csd_eq_t0_set_vol_off_db8(q30_mag_to_comp_db8(mag1k));
     csd_eq_t0_save_rate(hz, taps);
 }
 

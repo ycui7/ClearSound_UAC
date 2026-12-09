@@ -27,6 +27,8 @@ void csd_eq_t0_coef_commit(unsigned taps);
 void csd_eq_t0_coef_restore(void);
 void csd_eq_t0_set_en(unsigned en);
 unsigned csd_eq_t0_get_en(void);
+void csd_eq_t0_set_vol_off_db8(int db8);
+int  csd_eq_t0_get_vol_off_db8(void);
 
 void csd_eq_t0_poll_config(unsigned ch);
 unsigned csd_eq_t0_step(unsigned ch);

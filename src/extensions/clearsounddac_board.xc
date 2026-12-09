@@ -460,8 +460,9 @@ static void vol_clamp_button(void)
 static int vol_analog_common(void)
 {
     int const A_RES = 512, A_RANGE = (-24 * 256);   /* 2 dB step, -24 dB floor */
-    int t0 = volHostDl8[0] + volBtnDb8;
-    int t1 = volHostDl8[1] + volBtnDb8;
+    int eqOff = csd_eq_t0_get_vol_off_db8();
+    int t0 = volHostDl8[0] + volBtnDb8 + eqOff;
+    int t1 = volHostDl8[1] + volBtnDb8 + eqOff;
     int tmax = (t0 > t1) ? t0 : t1;
     if (tmax > 0) tmax = 0;                 /* never amplify */
     if (tmax < A_RANGE) tmax = A_RANGE;     /* analog cannot go below -24 dB */
@@ -498,7 +499,7 @@ static void vol_apply_digital(int ch, int aCom, client interface i2c_master_if i
 {
     /* aCom is applied to both channels by the analog stage, so the digital
      * trim carries only what is left for THIS channel. */
-    int total = volHostDl8[ch] + volBtnDb8 - aCom;
+    int total = volHostDl8[ch] + volBtnDb8 + csd_eq_t0_get_vol_off_db8() - aCom;
     unsigned reg = (ch == 0) ? ES9219Q_VOL_CTRL_LO : ES9219Q_VOL_CTRL_HI;
     int code = (total <= 0) ? (-total + 64) / 128 : 0;   /* 0.5 dB/LSB, round */
     /* Per-channel trim, added HERE because this function is the sole writer of
@@ -900,6 +901,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                 unsigned nhz = csd_eq_t0_poll_rate_change();
                 if (nhz) {
                     csd_eq_t0_reload_from_flash(nhz);
+                    vol_apply_all(i2c);
                 }
                 vol_mb_now += 1000000;              /* 1 ms @ 100 MHz */
             }
@@ -1143,6 +1145,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                 {
                     csd_eq_t0_coef_restore();
                     csd_eq_t0_erase_cur();
+                    vol_apply_all(i2c);
                     c[i] <: 1u;
                 }
                 else if (cmd == AUDIOHW_CMD_EQ_SET_EN)
@@ -1150,6 +1153,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     unsigned en = 0u;
                     c[i] :> en;
                     csd_eq_t0_set_en(en);
+                    vol_apply_all(i2c);
                     c[i] <: 1u;
                 }
                 else if (cmd == AUDIOHW_CMD_EQ_GEN_CLEAR)
@@ -1191,6 +1195,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     c[i] :> fs_hz;
                     c[i] <: 1u; /* ACK before synthesis/flash write to avoid SCPI timeout */
                     (void)csd_eq_gen_apply(fs_hz);
+                    vol_apply_all(i2c);
                 }
                 else if (cmd == AUDIOHW_CMD_DSP_STATE_SAVE)
                 {
@@ -1738,6 +1743,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                 if (btn_pair_fsm_hold_expired(&btn_pair) == BTN_PAIR_EV_FILTER_TOGGLE) {
                     unsigned next_en = csd_eq_t0_get_en() ? 0u : 1u;
                     csd_eq_t0_set_en(next_en);
+                    vol_apply_all(i2c);
                 }
                 break;
         }

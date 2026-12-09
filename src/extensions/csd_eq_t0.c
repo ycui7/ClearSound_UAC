@@ -29,6 +29,7 @@ static volatile int32_t  t0_k_word[CSD_KERNEL_MAX_TAPS] __attribute__((aligned(8
 static volatile unsigned t0_k_taps = 1u;
 static volatile unsigned t0_k_en   = 0u; /* 0 = unity bypass, 1 = user kernel */
 static volatile unsigned t0_eq_en  = 1u;
+static volatile int      t0_eq_vol_off_db8 = 0;
 static volatile unsigned t0_k_seq  = 0u;
 static volatile unsigned t0_dsd    = 0u;
 
@@ -133,6 +134,7 @@ void csd_eq_t0_reload_from_flash(unsigned hz)
 {
     unsigned taps = 0u;
     if (csd_eq_flash_load(hz, &taps, (int *)t0_k_word, CSD_KERNEL_MAX_TAPS)) {
+        t0_eq_vol_off_db8 = csd_eq_flash_get_vol_off_db8();
         csd_eq_t0_coef_commit(taps);
     }
 }
@@ -143,6 +145,7 @@ void csd_eq_t0_persist_cur(void)
     if (hz == 0u) hz = 48000u;
     unsigned taps = t0_k_taps;
     if (t0_k_en && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
+        csd_eq_flash_set_vol_off_db8(t0_eq_vol_off_db8);
         csd_eq_flash_save(hz, taps, (const int *)t0_k_word);
     }
 }
@@ -155,6 +158,7 @@ void csd_eq_t0_erase_cur(void)
 void csd_eq_t0_save_rate(unsigned hz, unsigned taps)
 {
     if (taps == 0u || taps > CSD_KERNEL_MAX_TAPS) return;
+    csd_eq_flash_set_vol_off_db8(t0_eq_vol_off_db8);
     csd_eq_flash_save(hz, taps, (const int *)t0_k_word);
     unsigned cur = t0_cur_hz ? t0_cur_hz : 48000u;
     if (hz == cur) {
@@ -187,6 +191,7 @@ void csd_eq_t0_coef_restore(void)
     t0_k_en = 0u;
     t0_k_taps = 1u;
     t0_k_word[0] = 0x40000000;
+    t0_eq_vol_off_db8 = 0;
     t0_k_seq++;
 }
 
@@ -207,6 +212,8 @@ void csd_eq_t0_set_en(unsigned en)
 }
 
 unsigned csd_eq_t0_get_en(void) { return t0_eq_en; }
+void csd_eq_t0_set_vol_off_db8(int db8) { t0_eq_vol_off_db8 = db8; }
+int  csd_eq_t0_get_vol_off_db8(void) { return (t0_eq_en && t0_k_en) ? t0_eq_vol_off_db8 : 0; }
 unsigned csd_eq_t0_is_engaged(void) { return t0_engaged; }
 
 void csd_eq_t0_poll_config(unsigned ch)

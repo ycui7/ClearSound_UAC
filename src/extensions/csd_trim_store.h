@@ -130,6 +130,8 @@ void csd_trim_reset_defaults(void);
 int csd_eq_flash_save(unsigned rate_hz, unsigned taps, const int *coef);
 int csd_eq_flash_load(unsigned rate_hz, unsigned *out_taps, int *out_coef, unsigned max_taps);
 int csd_eq_flash_erase(unsigned rate_hz);
+void csd_eq_flash_set_vol_off_db8(int db8);
+int  csd_eq_flash_get_vol_off_db8(void);
 
 /* Persistent DSP state (EQ/SRC enable) at 0x27000 (4 KB sector, tile[0] only).
  * load() returns packed bits: bit 0 = eq_en, bit 1 = src_en, bit 8 = valid. */

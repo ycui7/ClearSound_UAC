@@ -982,6 +982,10 @@ typedef struct {
     uint32_t rsv[3];
 } eq_fl_hdr_t;
 
+static int eq_fl_vol_off_db8 = 0;
+void csd_eq_flash_set_vol_off_db8(int db8) { eq_fl_vol_off_db8 = db8; }
+int  csd_eq_flash_get_vol_off_db8(void)    { return eq_fl_vol_off_db8; }
+
 static int eq_fl_slot_idx(unsigned rate_hz)
 {
     for (int i = 0; i < 8; i++)
@@ -1048,7 +1052,9 @@ int csd_eq_flash_save(unsigned rate_hz, unsigned taps, const int *coef)
             hdrs[idx].rate_hz = rate_hz;
             hdrs[idx].taps    = taps;
             hdrs[idx].chk     = eq_fl_checksum(&hdrs[idx], coef, taps);
-            hdrs[idx].rsv[0] = hdrs[idx].rsv[1] = hdrs[idx].rsv[2] = 0u;
+            hdrs[idx].rsv[0]  = (unsigned)eq_fl_vol_off_db8;
+            hdrs[idx].rsv[1]  = 0x564F4C31u; /* 'VOL1' */
+            hdrs[idx].rsv[2]  = 0u;
             if (fl_eraseDataSector(EQ_FL_META_OFF / sec_sz) != 0 ||
                 fl_writeData(EQ_FL_META_OFF, sizeof hdrs, (unsigned char *)hdrs, eq_scratch) != 0)
                 ok = 0;
@@ -1090,6 +1096,7 @@ int csd_eq_flash_load(unsigned rate_hz, unsigned *out_taps, int *out_coef, unsig
     fl_disconnect();
 
     if (hdr.chk != eq_fl_checksum(&hdr, out_coef, hdr.taps)) return 0;
+    eq_fl_vol_off_db8 = (hdr.rsv[1] == 0x564F4C31u) ? (int)hdr.rsv[0] : 0;
     *out_taps = hdr.taps;
     return 1;
 }
