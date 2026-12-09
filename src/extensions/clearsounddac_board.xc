@@ -1735,8 +1735,10 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
              * mid-hold bounce happens through the window-expiry path above. */
             case do_both => btn_both_tmr when timerafter(btn_both_to) :> void:
                 do_both = 0;
-                if (btn_pair_fsm_hold_expired(&btn_pair) == BTN_PAIR_EV_FILTER_TOGGLE)
-                    csd_filter_apply_toggle(i2c);
+                if (btn_pair_fsm_hold_expired(&btn_pair) == BTN_PAIR_EV_FILTER_TOGGLE) {
+                    unsigned next_en = csd_eq_t0_get_en() ? 0u : 1u;
+                    csd_eq_t0_set_en(next_en);
+                }
                 break;
         }
     }

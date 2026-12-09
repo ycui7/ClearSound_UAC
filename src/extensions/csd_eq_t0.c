@@ -206,6 +206,7 @@ void csd_eq_t0_set_en(unsigned en)
     }
 }
 
+unsigned csd_eq_t0_get_en(void) { return t0_eq_en; }
 unsigned csd_eq_t0_is_engaged(void) { return t0_engaged; }
 
 void csd_eq_t0_poll_config(unsigned ch)

@@ -26,6 +26,7 @@ void csd_eq_t0_coef_write(unsigned idx, int val);
 void csd_eq_t0_coef_commit(unsigned taps);
 void csd_eq_t0_coef_restore(void);
 void csd_eq_t0_set_en(unsigned en);
+unsigned csd_eq_t0_get_en(void);
 
 void csd_eq_t0_poll_config(unsigned ch);
 unsigned csd_eq_t0_step(unsigned ch);
