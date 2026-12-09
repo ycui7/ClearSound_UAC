@@ -389,7 +389,7 @@ void csd_eq_gen_init_default(void)
     }
     csd_eq_gen_clear();
     csd_eq_gen_set_preamp_milli(-3000);
-    csd_eq_gen_set_band(0u, 1u, CSD_EQ_FTYPE_LS, 100000u, 3000, 707u);
+    csd_eq_gen_set_band(0u, 1u, CSD_EQ_FTYPE_LS, 100000u, 3000, 500u); /* 1st-order (6 dB/oct) */
     csd_eq_gen_set_opts(1u, 0u); /* linear phase, MAX taps per rate */
     (void)csd_eq_gen_apply(-1);
 }
