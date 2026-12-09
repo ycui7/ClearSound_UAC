@@ -30,6 +30,7 @@ void csd_eq_gen_set_opts(unsigned phase_lin, unsigned req_taps);
  *   fs_hz == -1: update ALL 8 supported sample rates (+ commit live for active fs).
  * Returns 1 on success, 0 if fs_hz is invalid. */
 int  csd_eq_gen_apply(int fs_hz);
+void csd_eq_gen_init_default(void);
 
 #ifdef __cplusplus
 }

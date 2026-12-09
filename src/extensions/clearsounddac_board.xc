@@ -804,6 +804,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
     unsafe { csd_trim_set_clkblk((unsigned) c_trim_qspi); }
     csd_identity_stage(1u);                   /* server reached the read */
     int id_serial_ok = csd_flash_read_unique_serial();
+    csd_eq_gen_init_default();
     /* Publish it whether or not the read worked: the serial's consumer is the
      * USB descriptor and *IDN?, and a board that answers with a DERIVED
      * serial plus an honest SOURce? is more useable than one that sits at

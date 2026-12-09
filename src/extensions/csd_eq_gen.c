@@ -10,6 +10,7 @@
 #include "csd_dsp.h"
 #include "csd_eq_t0.h"
 #include "csd_eq_gen.h"
+#include "csd_trim_store.h"
 
 typedef struct {
     unsigned on;
@@ -374,4 +375,21 @@ int csd_eq_gen_apply(int fs_hz)
         }
     }
     return 0;
+}
+
+/* Populate QSPI flash with the factory-default 100 Hz +3 dB linear-phase bass
+ * low-shelf (Preamp -3 dB, LSC Fc 100 Hz Gain +3 dB Q 0.707, MAX taps) across
+ * all 8 sample rates if flash has no persisted EQ kernel yet. */
+void csd_eq_gen_init_default(void)
+{
+    unsigned taps = 0u;
+    int tmp[64];
+    if (csd_eq_flash_load(384000u, &taps, tmp, 64u)) {
+        return; /* Already populated in QSPI flash */
+    }
+    csd_eq_gen_clear();
+    csd_eq_gen_set_preamp_milli(-3000);
+    csd_eq_gen_set_band(0u, 1u, CSD_EQ_FTYPE_LS, 100000u, 3000, 707u);
+    csd_eq_gen_set_opts(1u, 0u); /* linear phase, MAX taps per rate */
+    (void)csd_eq_gen_apply(-1);
 }

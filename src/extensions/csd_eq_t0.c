@@ -197,8 +197,13 @@ void csd_eq_t0_set_en(unsigned en)
         t0_k_en = 0u;
         t0_k_taps = 1u;
         t0_k_word[0] = 0x40000000;
+        t0_k_seq++;
+    } else if (!t0_k_en) {
+        unsigned hz = t0_cur_hz ? t0_cur_hz : 48000u;
+        csd_eq_t0_reload_from_flash(hz);
+    } else {
+        t0_k_seq++;
     }
-    t0_k_seq++;
 }
 
 unsigned csd_eq_t0_is_engaged(void) { return t0_engaged; }
