@@ -368,9 +368,9 @@ window.addEventListener("DOMContentLoaded", () => {
     await refreshSnapshot();
   };
 
-  $("btnPersistLoad").onclick = async () => { await client.command("SYStem:PERSist:LOAD"); await refreshSnapshot(); };
-  $("btnPersistSave").onclick = async () => { await client.command("SYStem:PERSist:SAVe"); await refreshSnapshot(); };
-  $("btnPersistReset").onclick = async () => { await client.command("SYStem:PERSist:RESet"); await refreshSnapshot(); };
+  $("btnPersistLoad").onclick = async () => { await refreshSnapshot(); };
+  $("btnPersistSave").onclick = async () => { await client.savePersist(); await refreshSnapshot(); };
+  $("btnPersistReset").onclick = async () => { await client.resetPersist(); await refreshSnapshot(); };
 
   $("fgenAmpDb").oninput = (e) => { $("fgenAmpVal").textContent = `${Number(e.target.value).toFixed(1)} dBFS`; };
   $("btnFgenOff").onclick = async () => {
@@ -403,6 +403,14 @@ window.addEventListener("DOMContentLoaded", () => {
     userSlots.push({ name, bands: JSON.parse(JSON.stringify(currentBands)) });
     localStorage.setItem("csd_eq_slots", JSON.stringify(userSlots));
     renderEqSlots();
+  };
+  $("btnApplyEqOnDevice").onclick = async () => {
+    const preampDb = Number($("eqPreampDb").value) || 0;
+    const phase = $("eqPhase").value;
+    await client.applyEqFilter({ preampDb, bands: currentBands, phase, fs: -1 });
+    await new Promise((r) => setTimeout(r, 1500));
+    await client.command("EQ:STATe 1");
+    await refreshSnapshot();
   };
   $("btnApplyEqDac").onclick = async () => {
     await client.uploadEqKernel(currentQ30);

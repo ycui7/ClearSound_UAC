@@ -105,6 +105,40 @@ export class ScpiV2Client {
     return out;
   }
 
+  async applyEqFilter({ preampDb = 0, bands = [], phase = "linear", fs = -1 } = {}) {
+    await this.command("EQ:FILTer:CLEar");
+    if (Number.isFinite(preampDb) && Math.abs(preampDb) > 1e-4) {
+      await this.command(`EQ:FILTer:ADD "Preamp: ${preampDb.toFixed(1)} dB"`);
+    }
+    const typeMap = {
+      peaking: "PK",
+      lowshelf: "LSC",
+      highshelf: "HSC",
+      lowpass: "LP",
+      highpass: "HP",
+      notch: "NO",
+      bandpass: "BP",
+    };
+    let idx = 1;
+    for (const b of bands) {
+      if (b.enabled === false) continue;
+      const t = typeMap[b.type] || "PK";
+      const fc = Math.max(10, Math.min(192000, Number(b.freq) || 1000));
+      const g = Number(b.gainDb) || 0;
+      const q = Math.max(0.05, Math.min(100, Number(b.q) || 0.707));
+      await this.command(
+        `EQ:FILTer:ADD "Filter ${idx}: ON ${t} Fc ${fc.toFixed(1)} Hz Gain ${g.toFixed(1)} dB Q ${q.toFixed(3)}"`
+      );
+      idx++;
+    }
+    await this.command(`EQ:FILTer:PHASe ${phase === "minimum" ? "MIN" : "LIN"}`);
+    await this.command(`EQ:FILTer:APPLy ${fs}`, { checkErrors: false });
+  }
+
+  async savePersist()  { await this.command("SYSTem:SAVe"); }
+  async resetPersist() { await this.command("SYSTem:RESet"); }
+  async queryPersist() { return this.query("SYSTem:SAVe?"); }
+
   async fetchSnapshot() {
     const [
       idn,
@@ -142,10 +176,10 @@ export class ScpiV2Client {
       this.query("DAC:XTALk:STATe?"),
       this.query("DAC:XTALk:SCALe?"),
       this.query("MIX:GAIN?"),
-      this.query("AMP:POWer:STATe?"),
-      this.query("AMP:POWer:TIMeout?"),
-      this.query("SYStem:PERSist?"),
-      this.query("FGEN:STATe?"),
+      this.query("AMP:POWer:STATe?").catch(() => "ACTIVE"),
+      this.query("AMP:POWer:TIMeout?").catch(() => "-1"),
+      this.query("SYSTem:SAVe?").catch(() => "0,0,0"),
+      this.query("FGEN:STATe?").catch(() => "0,48000,0,0,0,0,0,0,0"),
     ]);
 
     const idnParts = idn.split(",");

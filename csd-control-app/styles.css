@@ -49,6 +49,16 @@ body {
   font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg-base);
   color: var(--text-primary);
+  touch-action: manipulation;
+}
+
+@media (max-width: 768px) {
+  body { font-size: 14px; }
+  header.topbar { padding: 8px 10px; gap: 6px; }
+  .grid-main { grid-template-columns: 1fr !important; padding: 8px !important; gap: 10px !important; }
+  .card.wide { grid-column: span 1 !important; }
+  button, select, input { min-height: 40px; font-size: 14px; }
+  canvas.sim-plot { width: 100%; height: auto; }
 }
 code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
