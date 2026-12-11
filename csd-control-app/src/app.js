@@ -103,6 +103,8 @@ async function refreshSnapshot() {
   $("fgenStatusBadge").textContent = s.fgen.mode === 0 ? "OFF" : `MODE ${s.fgen.mode} @ ${s.fgen.fs} Hz`;
 }
 
+const IS_LOCAL_DEV = ["localhost", "127.0.0.1", ""].includes(location.hostname);
+
 async function connectToggle() {
   if (client) {
     await client.close();
@@ -110,7 +112,7 @@ async function connectToggle() {
     setConnectedUi(false);
     return;
   }
-  const kind = $("transportSelect").value;
+  const kind = IS_LOCAL_DEV ? $("transportSelect").value : "webmidi";
   let transport;
   if (kind === "webmidi") transport = await WebMidiTransport.open();
   else if (kind === "serverws") transport = await ServerWsMidiTransport.open();
@@ -469,6 +471,12 @@ window.addEventListener("DOMContentLoaded", () => {
     if (cmd.includes("?")) await client.query(cmd);
     else await client.command(cmd);
   };
+
+  if (!IS_LOCAL_DEV) {
+    const sel = $("transportSelect");
+    sel.value = "webmidi";
+    sel.style.display = "none";
+  }
 
   buildFgenMatrices();
   renderPeqBands();
