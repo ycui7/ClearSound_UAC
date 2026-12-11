@@ -1,0 +1,9 @@
+{
+  "name": "ClearSound DAC Control",
+  "short_name": "ClearSound",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#161616",
+  "theme_color": "#161616",
+  "description": "WebMIDI control app for ClearSound DAC (EQ, SRC, FGEN, Persistence)"
+}

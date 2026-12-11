@@ -135,6 +135,32 @@ export class ScpiV2Client {
     await this.command(`EQ:FILTer:APPLy ${fs}`, { checkErrors: false });
   }
 
+  async applyEqApoText(apoText, { phase = "linear", fs = -1 } = {}) {
+    await this.command("EQ:FILTer:CLEar");
+    const lines = String(apoText || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#"));
+    for (const line of lines) {
+      const safe = line.replace(/"/g, "");
+      await this.command(`EQ:FILTer:ADD "${safe}"`);
+    }
+    await this.command(`EQ:FILTer:PHASe ${phase === "minimum" ? "MIN" : "LIN"}`);
+    await this.command(`EQ:FILTer:APPLy ${fs}`, { checkErrors: false });
+  }
+
+  async setFgen33220a({ func = "SIN", freqHz = 1000, vpp = 1.0, offsetV = 0.0, outputOn = true } = {}) {
+    await this.command(`FUNCtion ${func}`);
+    if (func !== "DC" && func !== "NOIS") {
+      await this.command(`FREQuency ${Number(freqHz).toFixed(2)}`);
+    }
+    if (func !== "DC") {
+      await this.command(`VOLTage ${Number(vpp).toFixed(4)}`);
+    }
+    await this.command(`VOLTage:OFFSet ${Number(offsetV).toFixed(4)}`);
+    await this.command(`OUTPut ${outputOn ? "ON" : "OFF"}`);
+  }
+
   async savePersist()  { await this.command("SYSTem:SAVe"); }
   async resetPersist() { await this.command("SYSTem:RESet"); }
   async queryPersist() { return this.query("SYSTem:SAVe?"); }

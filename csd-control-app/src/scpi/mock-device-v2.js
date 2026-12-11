@@ -276,6 +276,24 @@ export class MockDeviceV2 {
       return null;
     }
 
+    if (u === "SYSTEM:SAVE") {
+      this._saved = [this.eqEn ? 1 : 0, this.srcEn ? 1 : 0, 1];
+      return null;
+    }
+    if (u === "SYSTEM:SAVE?") {
+      const s = this._saved || [0, 0, 0];
+      return `${s[0]},${s[1]},${s[2]}`;
+    }
+    if (u === "SYSTEM:RESET") {
+      this._saved = [0, 0, 0];
+      return null;
+    }
+    if (u.startsWith("EQ:FILTER:") || u.startsWith("FUNCTION ") ||
+        u.startsWith("FREQUENCY ") || u.startsWith("VOLTAGE") || u.startsWith("OUTPUT ")) {
+      if (u.startsWith("OUTPUT OFF")) this.fgen.mode = 0;
+      else if (u.startsWith("OUTPUT ON")) this.fgen.mode = 1;
+      return null;
+    }
     this.errors.push(`-113,"Undefined header: ${cmd}"`);
     return null;
   }

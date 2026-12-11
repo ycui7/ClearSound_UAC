@@ -393,6 +393,50 @@ window.addEventListener("DOMContentLoaded", () => {
   };
 
   $("btnEqFlat").onclick = async () => { await client.command("EQ:STATe 0"); await refreshSnapshot(); };
+  $("btnEqBass3").onclick = async () => {
+    $("eqPreampDb").value = "-3.0";
+    $("eqPhase").value = "linear";
+    currentBands = [{ type: "lowshelf", freq: 100, gainDb: 3.0, q: 0.5, enabled: true }];
+    renderPeqBands();
+    updateEqSimAndPlot();
+    await client.applyEqFilter({ preampDb: -3.0, bands: currentBands, phase: "linear", fs: -1 });
+    await new Promise((r) => setTimeout(r, 1500));
+    await client.command("EQ:STATe 1");
+    await refreshSnapshot();
+  };
+  $("btnEqBass6").onclick = async () => {
+    $("eqPreampDb").value = "-6.0";
+    $("eqPhase").value = "linear";
+    currentBands = [{ type: "lowshelf", freq: 100, gainDb: 6.0, q: 0.707, enabled: true }];
+    renderPeqBands();
+    updateEqSimAndPlot();
+    await client.applyEqFilter({ preampDb: -6.0, bands: currentBands, phase: "linear", fs: -1 });
+    await new Promise((r) => setTimeout(r, 1500));
+    await client.command("EQ:STATe 1");
+    await refreshSnapshot();
+  };
+  $("btnApplyEqApo").onclick = async () => {
+    const txt = $("eqApoText").value.trim();
+    if (!txt) return;
+    await client.applyEqApoText(txt, { phase: $("eqPhase").value, fs: -1 });
+    await new Promise((r) => setTimeout(r, 1500));
+    await client.command("EQ:STATe 1");
+    await refreshSnapshot();
+  };
+  $("btnFgen33220On").onclick = async () => {
+    await client.setFgen33220a({
+      func: $("fgen33220Func").value,
+      freqHz: Number($("fgen33220Freq").value) || 1000,
+      vpp: Number($("fgen33220Vpp").value) || 1.0,
+      offsetV: 0,
+      outputOn: true,
+    });
+    await refreshSnapshot();
+  };
+  $("btnFgen33220Off").onclick = async () => {
+    await client.command("OUTPut OFF");
+    await refreshSnapshot();
+  };
   $("btnAddBand").onclick = () => {
     currentBands.push({ type: "peaking", freq: 1000, gainDb: 0, q: 1.0, enabled: true });
     renderPeqBands();

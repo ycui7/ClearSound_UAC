@@ -2,8 +2,10 @@
 <html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <meta name="theme-color" content="#161616">
   <title>ClearSound DAC Control</title>
+  <link rel="manifest" href="manifest.json">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -177,8 +179,21 @@
       </div>
 
       <div class="row">
-        <strong data-i18n="impulseTitle">Repeated Impulse (IR Measurement)</strong>
-        <span class="badge warn" data-i18n="impulseDeferred">Deferred — pending firmware FGEN:IMPulse</span>
+        <strong>33220A Quick Gen:</strong>
+        <select id="fgen33220Func">
+          <option value="SIN" selected>SIN</option>
+          <option value="SQU">SQU</option>
+          <option value="RAMP">RAMP</option>
+          <option value="PULS">PULS</option>
+          <option value="NOIS">NOIS</option>
+          <option value="DC">DC</option>
+        </select>
+        <input id="fgen33220Freq" type="number" min="1" max="192000" step="1" value="1000" style="width:86px" title="Freq (Hz)">
+        <span class="hint">Hz</span>
+        <input id="fgen33220Vpp" type="number" min="0" max="2" step="0.1" value="1.0" style="width:66px" title="Vpp">
+        <span class="hint">Vpp</span>
+        <button id="btnFgen33220On" class="primary" disabled>OUTPut ON</button>
+        <button id="btnFgen33220Off" class="danger" disabled>OUTPut OFF</button>
       </div>
     </section>
 
@@ -187,6 +202,8 @@
       <h2><span data-i18n="eqSwitcher">One-Click EQ Switcher, Kernel Generator & Local Simulator</span></h2>
       <div class="row" id="eqSlotBar">
         <button id="btnEqFlat" class="active-eq" disabled data-i18n="flatBypass">Flat / Bypass (Unity)</button>
+        <button id="btnEqBass3" disabled>+3 dB Bass (1st-Ord 100 Hz)</button>
+        <button id="btnEqBass6" disabled>+6 dB Bass (2nd-Ord 100 Hz)</button>
       </div>
 
       <div class="row" style="margin-top:10px">
@@ -214,6 +231,13 @@
 
       <div id="peqBands"></div>
       <canvas id="eqPlot" class="sim-plot" width="900" height="220"></canvas>
+      <details style="margin-top:10px">
+        <summary style="cursor:pointer;font-weight:600">Equalizer APO Text Import (Paste &amp; Apply On-Device)</summary>
+        <textarea id="eqApoText" rows="4" class="mono" style="width:100%;margin-top:6px;padding:8px;background:var(--bg-inset);color:var(--text-primary);border:1px solid var(--border);border-radius:6px" placeholder="Preamp: -3.0 dB&#10;Filter 1: ON LSC Fc 100 Hz Gain 3.0 dB Q 0.500"></textarea>
+        <div class="row" style="margin-top:6px">
+          <button id="btnApplyEqApo" class="primary" disabled>Apply APO Text (All Rates)</button>
+        </div>
+      </details>
     </section>
 
     <!-- SCPI Console -->
