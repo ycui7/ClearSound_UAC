@@ -287,13 +287,12 @@ static void led_render(void)
             v4f = 0xD; v4e = 0x7; v8d = 0x70; d3g = 1;
             break;
     }
-    /* Linear-phase indication: D2 blue (4E b2, active-LOW) flashes at 1 Hz
-     * while the ES9219Q filter preset is linear phase (reg 7 [7:5] == 000).
-     * Lowest display priority -- muted (blue-solid owns the die) and the
-     * error states keep their proven display untouched. */
+    /* EQ-enabled indication: D2 blue (4E b2, active-LOW) flashes at 1 Hz
+     * while EQ is enabled. Lowest display priority -- muted (blue-solid owns
+     * the die) and the error states keep their proven display untouched. */
     if ((led_state == LED_ST_RATE || led_state == LED_ST_ALL_OFF ||
          led_state == LED_ST_SOLID_RED) &&
-        ((s_filter_bits >> 5) & 0x7u) == 0u) {
+        csd_eq_t0_get_en()) {
         if (led_flt_on) v4e &= ~0x4u;   /* lit  (drive low) */
         else            v4e |=  0x4u;   /* dark               */
     }
@@ -1154,6 +1153,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     c[i] :> en;
                     csd_eq_t0_set_en(en);
                     vol_apply_all(i2c);
+                    led_render();
                     c[i] <: 1u;
                 }
                 else if (cmd == AUDIOHW_CMD_EQ_GEN_CLEAR)
@@ -1744,6 +1744,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
                     unsigned next_en = csd_eq_t0_get_en() ? 0u : 1u;
                     csd_eq_t0_set_en(next_en);
                     vol_apply_all(i2c);
+                    led_render();
                 }
                 break;
         }
