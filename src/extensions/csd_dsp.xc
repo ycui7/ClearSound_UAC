@@ -541,10 +541,18 @@ void csd_dsp_frame(unsigned *s)
              * the tail call below and never reach this branch, so the tap
              * now follows the feed in every path.
              * REVERT: restore publish above the handoff. */
-            s[0] = csd_eq_handoff(s[0], s[1]);
-            s[1] = csd_eq_stage_r;
-            eq_pushed = csd_eq_pushed;
-            /* REVERT(dp199): feed-mirror gated on echo!=2 — the ONLY
+            /* Tile[0] EQ already ran in decouple; the tile[1] legacy ring is
+             * only the resampler feed owner. Keep its per-frame C call out of
+             * the bit-timed loop unless SRC owns the feed: at 384 kHz the
+             * extra call corrupted the release-build stream. */
+            if (csd_feed_owner || csd_src_armed()) {
+                s[0] = csd_eq_handoff(s[0], s[1]);
+                s[1] = csd_eq_stage_r;
+                eq_pushed = csd_eq_pushed;
+            } else {
+                eq_pushed = 0u;
+            }
+            /* REVERT(dp199): feed-mirror gated on echo!=2 -- the ONLY
              * readers of csd_feed_w0/w1 are the ECHO-1 mic-mirror branch
              * below (and the FEED? SCPI view, meaningless under ECHO 2
              * because the mirror that would carry them is skipped). The

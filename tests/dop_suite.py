@@ -96,7 +96,7 @@ def test_dop_acoustic(scpi, dac_dev, mic_dev, fs, eq_on, plot_path=None):
     bounce_rate(dac_dev, fs)
     err = upload_fir(scpi, max_taps, 0, gain_q30=0x20000000) if eq_on else '0,"No error"'
 
-    raw = _write_tmp(make_dop_stream(fs, int(fs * 4.0), amp=0.5))
+    raw = _write_tmp(make_dop_stream(fs, int(fs * 4.0), amp=0.65))
     wav = raw + ".mic.wav"
     try:
         p = subprocess.Popen(
