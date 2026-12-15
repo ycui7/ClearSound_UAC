@@ -41,29 +41,28 @@ static unsigned t0_applied_seq[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 static volatile unsigned t0_cfg_done[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 static int t0_ready[2] = { 0, 0 };
 
-/* Producer-owned DoP detector state. */
-static unsigned t0_dop;
-static int t0_dop_cnt;
-static int t0_dop_leave;
+/* DoP bypass is detected inside the EQ workers, off the audio (decouple)
+ * hot path. Both channels are checked on the same ring slot so a vote needs
+ * both channels on the same frame (as the removed producer-side check did).
+ * 4 consecutive marked frames enter bypass; 8 unmarked frames leave it.
+ * Matcher accepts the spec marker in byte 3 (lib_xua DSD_MASK) and the
+ * app-level DOP_MARK layout (byte0 == byte2, both 0x05/0xFA). */
+typedef struct { unsigned cnt; unsigned leave; unsigned bypass; unsigned expect; } t0_dop_state_t;
+/* Keep new state out of .dp.bss.4 so the hot objects' relative layout does
+ * not move (tail-only section on tile[0]). */
+static t0_dop_state_t t0_dop_st[2] __attribute__((section(".dp.bss.large")));
+static unsigned t0_live_taps[2] __attribute__((section(".dp.bss.large")));
 
 unsigned csd_eq_t0_stage_r;
 
-#define T0_DOP_MARK(s) ( ((s) & 0xffu) == (((s) >> 16) & 0xffu) && \
-                         (((s) & 0xffu) == 0x05u || ((s) & 0xffu) == 0xFAu) )
-
-static void t0_dop_check(unsigned l, unsigned r)
+static unsigned t0_dop_marker(unsigned s)
 {
-    int match = T0_DOP_MARK(l) && T0_DOP_MARK(r);
-    if (match) {
-        t0_dop_leave = 0;
-        if (t0_dop_cnt < 4 && ++t0_dop_cnt >= 4) t0_dop = 1u;
-    } else {
-        t0_dop_cnt = 0;
-        if (t0_dop && ++t0_dop_leave >= 8) {
-            t0_dop = 0u;
-            t0_dop_leave = 0;
-        }
-    }
+    unsigned b3 = (s >> 24) & 0xffu;
+    if (b3 == 0x05u || b3 == 0xFAu) return b3;
+    unsigned b0 = s & 0xffu;
+    unsigned b2 = (s >> 16) & 0xffu;
+    if (b0 == b2 && (b0 == 0x05u || b0 == 0xFAu)) return b0;
+    return 0u;
 }
 
 unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
@@ -228,12 +227,14 @@ void csd_eq_t0_poll_config(unsigned ch)
 
     unsigned en = t0_k_en && t0_eq_en;
     unsigned taps = t0_k_taps;
+    t0_live_taps[ch] = 0u;
     if (en && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
         for (unsigned i = 0u; i < taps; i++) {
             t0_k_live[ch][i] = t0_k_word[i];
         }
         memset(t0_fir_hist[ch], 0, sizeof t0_fir_hist[ch]);
         filter_fir_s32_init(&t0_fir_vpu[ch], t0_fir_hist[ch], taps, t0_k_live[ch], 0);
+        t0_live_taps[ch] = taps;
         t0_ready[ch] = 1;
     }
 
@@ -260,8 +261,33 @@ unsigned csd_eq_t0_step(unsigned ch)
     unsigned rd = t0_rd[ch];
     if (rd == t0_wr_pub) return 0u;
     unsigned slot = rd & CSD_T0_RING_MASK;
-    int32_t x = (int32_t)t0_rin[slot][ch];
-    if (t0_ready[ch]) {
+    int32_t x  = (int32_t)t0_rin[slot][ch];
+    int32_t xo = (int32_t)t0_rin[slot][ch ^ 1u];
+
+    t0_dop_state_t *d = &t0_dop_st[ch];
+    unsigned m = t0_dop_marker((unsigned)x);
+    if (m == 0u || t0_dop_marker((unsigned)xo) != m) m = 0u;
+    unsigned expect = d->expect ? d->expect : 0x05u;
+    if (m == expect) {
+        d->expect = expect ^ 0xFFu;
+        d->leave = 0u;
+        if (d->cnt < 4u && ++d->cnt >= 4u) d->bypass = 1u;
+    } else {
+        d->cnt = 0u;
+        d->expect = 0x05u;
+        if (d->bypass && ++d->leave >= 8u) {
+            d->bypass = 0u;
+            d->leave = 0u;
+            unsigned taps = t0_live_taps[ch];
+            if (t0_ready[ch] && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
+                memset(t0_fir_hist[ch], 0, sizeof t0_fir_hist[ch]);
+                filter_fir_s32_init(&t0_fir_vpu[ch], t0_fir_hist[ch],
+                                    taps, t0_k_live[ch], 0);
+            }
+        }
+    }
+
+    if (!d->bypass && t0_ready[ch]) {
         x = filter_fir_s32(&t0_fir_vpu[ch], x);
     }
     t0_rout[slot][ch] = (int)x;
