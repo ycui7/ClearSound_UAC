@@ -327,3 +327,41 @@ the missing dependency. Items below are the dependencies.
     and all 8 coefficient arrays are tightly packed and 4 KB sector-aligned at
     `0x11000..0x26FFF` (`4096` taps = 16 KB exact, `2048` taps = 8 KB exact,
     `1792` taps = 8 KB, `768`/`192` taps = 4 KB -> 92 KB total, zero spillover).
+
+## Post-v1.7 audit items (added 2026-12-15; owner directive: one by one, release each on full PASS)
+
+13. **EQ kernel upload race (single-buffered `t0_k_word`).** `EQ:KERnel:LOAD` can
+    run while audio is streaming; a tile[0] worker can copy a partly overwritten
+    kernel while the old sequence number is still valid. Fix with a true
+    double-buffered kernel bank publish/select; add a live-upload stress gate
+    (upload while streaming, require exact filter output and no torn kernel).
+    Prepared patch: `/tmp/item3_kernel_doublebuf.patch` (unapplied).
+
+14. **Undersized tile[1] DSP arrays (dormant).** `csd_dsp_store.c` defines
+    `csd_k_live[1]` and `csd_fir_hist[2][1]` while `csd_dsp_bq.c` still references
+    full-size arrays. The engine is dormant (`csd_dsp_bq_config()` early-returns),
+    so no current overflow; fix definitions or delete dead legacy engine. Do not
+    re-enable without fixing.
+
+15. **Legacy tile[1] EQ path still present.** Tile[1] EQ ring/task and preset-2
+    handoff branch remain. Release v1.7 skips its per-frame handoff only when SRC
+    does not own the feed; with SRC armed the stale path still sits in the hot
+    loop. Remove/isolate it while preserving SRC feed ownership.
+
+16. **SRC per-phase input FFT recomputation (throughput).** Share one input FFT
+    per block across polyphase phases instead of recomputing per phase; gate
+    per-word `s_xt_out`/`s_xt_in` probe stores on probe mask. Prepared file:
+    `/tmp/item4_csd_src_block.c` (`/tmp/make_item4.py`). Requires bit-perfect +
+    max-stress requalification.
+
+17. **REG-05 MCLK-change pop suppression is marginal.** Failed once on an
+    intermediate debug build (`+9.0 dB`; isolated `+8.3 dB`; limit `<= +8 dB`),
+    passed 7/7 on final release and debug v1.7 builds. Diagnose whether it is
+    bench noise or a real margin issue.
+
+18. **600 MHz variant not rebuilt or gated in v1.7.** Release qualification covers
+    the 800 MHz target only. Add dual-clock release gate.
+
+19. **DFU upgrade path not exercised twice on hardware in v1.7.** DFU bin is
+    generated and provenance-matched; run the two-consecutive-DFU-upgrade test
+    with audio verification after each pass.
