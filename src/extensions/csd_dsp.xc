@@ -41,17 +41,8 @@
  * inline on this thread at high rate. Default engine is therefore the vendor
  * biquad (O(1)/sample, no burst); build with -DCSD_DSP_ENGINE_FD=1 to restore
  * the block path for offline experiments. */
-void csd_dsp_fd_config(int rate_idx);
-void csd_dsp_fd_clear(void);
-int  csd_dsp_fd_ready(void);
-void csd_dsp_fd_frame(unsigned s[2]);   // same element type as the lib_xua hook
-
-/* Bass shelf via lib_audio_dsp adsp_biquad (VPU asm): [b0,b1,b2,-a1,-a2] in
- * Q(1+lsh).30, coefficients from tools/dsp/gen_biquad.py. */
-void csd_dsp_bq_config(int rate_idx);
-void csd_dsp_bq_clear(void);
-int  csd_dsp_bq_ready(void);
-void csd_dsp_bq_frame(unsigned s[2]);
+/* Tile[1] EQ engine entry points removed: EQ now runs on tile[0]
+ * (csd_eq_t0_task); tile[1] is 100% the SRC feed/compute core. */
 
 /* Adopt a posted preset on the audio thread. Defined with the posting side
  * below; needed by both audio-thread entry points (set_rate, frame hook). */
@@ -69,22 +60,6 @@ static void csd_dsp_apply_pending_preset(void);
 static unsigned s_eq_en = 1u;
 void csd_dsp_set_eq_en(unsigned en) { s_eq_en = en ? 1u : 0u; }
 unsigned csd_dsp_get_eq_en(void)    { return s_eq_en; }
-
-/* Engine selection. Default = vendor biquad (VPU asm, O(1) per sample, no
- * burst -> safe on the audiohub thread). CSD_DSP_ENGINE_FD=1 restores the
- * fd_block_fir block path for offline experiments; it is known to trip
- * HandleSampleClock at high rates when called inline here. */
-#ifdef CSD_DSP_ENGINE_FD
-#define CSD_ENGINE_CONFIG(i) csd_dsp_fd_config(i)
-#define CSD_ENGINE_CLEAR()   csd_dsp_fd_clear()
-#define CSD_ENGINE_READY()   csd_dsp_fd_ready()
-#define CSD_ENGINE_FRAME(s)  csd_dsp_fd_frame(s)
-#else
-#define CSD_ENGINE_CONFIG(i) csd_dsp_bq_config(i)
-#define CSD_ENGINE_CLEAR()   csd_dsp_bq_clear()
-#define CSD_ENGINE_READY()   csd_dsp_bq_ready()
-#define CSD_ENGINE_FRAME(s)  csd_dsp_bq_frame(s)
-#endif
 
 static struct {
     int32_t ring[2][CSD_DSP_MAX_TAPS];  // history (delay line / FIR state)
@@ -496,21 +471,6 @@ void csd_dsp_frame(unsigned *s)
                 eq_pushed = csd_eq_pushed;
             }
         }
-#ifdef CSD_DSP_INLINE_EQ
-        /* A/B control of the relocation measurement (see block above): the
-         * inline engine cost ~121-154 ticks per frame on the bit-timed loop
-         * and collapsed the software LRCLK from 383,736/s to 255,830/s at
-         * 384 kHz. Disabled by default (owner rule: disabled config stays
-         * with a why-note); define to reproduce the collapsed arm. */
-        else if (CSD_ENGINE_READY()) {
-            timer eqt; unsigned eq0, eq1;
-            eqt :> eq0;
-            CSD_ENGINE_FRAME(s);
-            eqt :> eq1;
-            g_csd_eq_frames++;
-            { unsigned d = eq1 - eq0; if (d > g_csd_eq_ticks_max) g_csd_eq_ticks_max = d; }
-        }
-#endif
         else {
             /* Relocated EQ (see the relocation block above): ONE C call per
              * frame does the whole O(1) hand-off -- engaged check, ring
@@ -1262,40 +1222,24 @@ unsigned g_csd_eq_pause_events, g_csd_eq_pause_ticks_max;
 void csd_dsp_eq_task(void)
 {
     thread_speed();
-    unsigned applied_seq = 0xFFFFFFFFu, applied_eng = 0xFFFFFFFFu;
+    unsigned applied_seq = 0xFFFFFFFFu;
     unsigned applied_cseq = 0xFFFFFFFFu;   /* host-kernel aperture seq (bq.c) */
     timer t;
     timer pt;
     unsigned deadline = 0u;
     while (1) {
         unsigned seq = csd_eq_cfg_seq_get();
-        unsigned eng = csd_eq_cfg_on_get();
-        /* One volatile load per iteration: a kernel-container publication
-         * from the diagnostic thread adopts HERE, through the same
-         * pause/config/resync/engage block a PRESet change drives -- the
-         * bit-timed loop is not involved (see the aperture block in
-         * csd_dsp_bq.c). */
+        /* The legacy tile[1] EQ engine is isolated: this task is the SRC
+         * feed pump only. A configuration/kernel change still resyncs the
+         * feed ring epoch so no stale cross-config frame reaches the SRC. */
         unsigned cseq = csd_dsp_bq_coef_seq();
-        if (seq != applied_seq || eng != applied_eng || cseq != applied_cseq) {
-            applied_seq = seq; applied_eng = eng; applied_cseq = cseq;
-            /* PAUSE / LOAD / RESUME (owner directive 2026-11-10): engaging
-             * off FIRST makes the producer pass frames through unfiltered
-             * (byte-exact, not counted as an overrun) so the ring drains and
-             * no frame is EVER processed against a mixed or half-published
-             * image; config re-inits engine state from a fully validated
-             * copy; resync drops the stale backlog and bumps the epoch; the
-             * resume engages the one complete new image. All of it runs on
-             * THIS core -- the software-LRCLK loop pays nothing beyond the
-             * engaged load it already does every frame. */
-            csd_eq_engage(0u);
+        if (seq != applied_seq || cseq != applied_cseq) {
+            applied_seq = seq; applied_cseq = cseq;
 #ifdef CSD_EQ_DIAG_WITNESS
             unsigned p0, p1;
             pt :> p0;
 #endif
-            if (eng) CSD_ENGINE_CONFIG((int)csd_eq_cfg_idx_get());
-            else     CSD_ENGINE_CLEAR();
-            csd_eq_take_resync();     /* new engine epoch, clean pipeline   */
-            csd_eq_engage(eng && (unsigned)CSD_ENGINE_READY());
+            csd_eq_take_resync();     /* new epoch, clean pipeline          */
 #ifdef CSD_EQ_DIAG_WITNESS
             pt :> p1;
             g_csd_eq_pause_events++;
