@@ -353,11 +353,12 @@ the missing dependency. Items below are the dependencies.
     config/engage). Full suite PASS RC=0 (`item15_full.log`) and max-stress
     8/8 PASS; release v1.7.3.
 
-16. **SRC per-phase input FFT recomputation (throughput).** Share one input FFT
-    per block across polyphase phases instead of recomputing per phase; gate
-    per-word `s_xt_out`/`s_xt_in` probe stores on probe mask. Prepared file:
-    `/tmp/item4_csd_src_block.c` (`/tmp/make_item4.py`). Requires bit-perfect +
-    max-stress requalification.
+16. **SRC per-phase input FFT recomputation (throughput). [DONE 2026-12-15]**
+    One `fd_block_fir_add_data` + shared input FFT per block per channel;
+    every phase computes with its own filter on the shared phase-0 input
+    state. Bank geometry guard enforces equal td_block_length/block_count;
+    `s_xt_out`/probe stores gated on probe. Full suite PASS RC=0
+    (`item16_full3.log`) and max-stress 8/8 PASS; release v1.7.4.
 
 17. **REG-05 MCLK-change pop suppression is marginal.** Failed once on an
     intermediate debug build (`+9.0 dB`; isolated `+8.3 dB`; limit `<= +8 dB`),
