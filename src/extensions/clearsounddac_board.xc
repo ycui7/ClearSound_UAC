@@ -339,6 +339,18 @@ static inline void ES9219Q_PLL_REGWRITE(unsigned reg, unsigned val, client inter
  * drive AMP_EN low and hold the codec in reset through the port bits so the
  * output stage is silent while the DFU bootloader runs and at the next boot.
  * The next firmware boot re-initialises the codec and enables the amp last. */
+/* Host audio stream state callback (lib_xua endpoint0, tile[0]). Enable the
+ * amp only while a stream is active; turns it off when the host stops the
+ * stream or resets the bus. Boot and DFU never hear the amp/codec startup. */
+void UserAudioStreamState(int inputActive, int outputActive)
+{
+    if (inputActive || outputActive)
+        gpio_8d_reset |= 0x20u;
+    else
+        gpio_8d_reset &= ~0x20u;
+    led_render();
+}
+
 void xua_user_pre_reboot(void)
 {
     gpio_8d_reset = 0u;
@@ -2732,8 +2744,8 @@ void csd_AudioHwConfig_UnMute(void){
     DAC_REGWRITE(ES9219Q_DOP_N_VOL_RAMP_RATE,
                  (ES9219Q_DOP_N_VOL_RAMP_RATE_VALUE | ES9219Q_DOP_ENABLE |
                   ES9219Q_VOLUME_RATE));
-    /* Amp enabled LAST, after volume restore + mute ramp-up, so boot and
-     * DFU-exit never expose a raw codec to the headphones. */
-    GPIO_WR(0, CODEC_RELEASE_RESET);
+    /* AMP stays off here: the lib_xua stream-state callback
+     * (UserAudioStreamState) enables it only while a host stream is active,
+     * so boot/DFU-exit never expose a raw codec to the headphones. */
     csd_audiohw_unlock();
 }
