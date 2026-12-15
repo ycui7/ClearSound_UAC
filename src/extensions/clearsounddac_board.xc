@@ -2359,10 +2359,11 @@ void csd_AudioHwInit(const csd_config_t &config)
     //    DAC_REGREAD(reg, regVal);
     //     debug_printf("I2C_READ\tAddr: 0x%x\t(%d)\tValue: 0x%x\t(%d)\n", reg, reg, regVal, regVal );
     //}
-    /* Codec configured, clocked and system-muted: enable the amplifier LAST
-     * so the boot transient cannot reach the headphones. */
+    /* Codec configured, clocked and system-muted; keep AMP_EN LOW through
+     * boot. The amplifier is enabled in csd_AudioHwConfig_UnMute, after a
+     * stream config has stabilised the clocks/codec (boot/DFU-exit silent). */
     delay_milliseconds(2);
-    GPIO_WR(0, CODEC_RELEASE_RESET);
+    GPIO_WR(0, 0x10u);
     csd_audiohw_unlock();
 }
 
@@ -2727,5 +2728,8 @@ void csd_AudioHwConfig_UnMute(void){
     DAC_REGWRITE(ES9219Q_DOP_N_VOL_RAMP_RATE,
                  (ES9219Q_DOP_N_VOL_RAMP_RATE_VALUE | ES9219Q_DOP_ENABLE |
                   ES9219Q_VOLUME_RATE));
+    /* Amp enabled LAST, after volume restore + mute ramp-up, so boot and
+     * DFU-exit never expose a raw codec to the headphones. */
+    GPIO_WR(0, CODEC_RELEASE_RESET);
     csd_audiohw_unlock();
 }
