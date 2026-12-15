@@ -127,9 +127,11 @@ unsigned csd_eq_t0_watch = 0u;
 void csd_eq_t0_set_rate(unsigned hz)
 {
     if (hz == 0u || hz == t0_cur_hz) return;
-    /* DoP is only legal/used at the high-rate carriers; keep the worker fast
-     * path completely free of DoP work at 44.1-96 kHz and at fragile 384 kHz. */
-    csd_eq_t0_watch = (hz == 176400u || hz == 192000u || hz == 352800u) ? 1u : 0u;
+    /* DoP carriers are the 44.1 kHz high-rate family only: DoP64 needs
+     * >= 176.4 kHz and DoP128 needs >= 352.8 kHz. 48 kHz-family rates
+     * (192/384 kHz), 96 kHz and lower never carry standard DoP, so keep the
+     * worker fast path free of DoP work there. */
+    csd_eq_t0_watch = (hz == 176400u || hz == 352800u) ? 1u : 0u;
     /* Do NOT wipe the kernel here: notify AudioHwRemoteTile0 to reload the
      * persisted kernel for the new sample rate from QSPI flash. */
     t0_cur_hz = hz;
