@@ -360,10 +360,14 @@ the missing dependency. Items below are the dependencies.
     `s_xt_out`/probe stores gated on probe. Full suite PASS RC=0
     (`item16_full3.log`) and max-stress 8/8 PASS; release v1.7.4.
 
-17. **REG-05 MCLK-change pop suppression is marginal.** Failed once on an
-    intermediate debug build (`+9.0 dB`; isolated `+8.3 dB`; limit `<= +8 dB`),
-    passed 7/7 on final release and debug v1.7 builds. Diagnose whether it is
-    bench noise or a real margin issue.
+17. **REG-05 MCLK-change pop suppression is marginal. [DIAGNOSED 2026-12-15]**
+    Not bench noise: per-event capture shows a real stream-start click aligned
+    at +36..40 ms after every `aplay` launch; peaks vary -59.6..-67.9 dBFS over
+    a -70..-71 dBFS ambient (delta -1..+11.5 dB). The existing mute/unmute
+    pop-suppression path has a real ~-60 dBFS transient at stream start, so
+    an 8 dB ambient-relative threshold is marginal (passes/fails on event
+    phase). No regression from items 13-16 (all releases pass when phases are
+    favourable); left as real-margin finding, no code change.
 
 18. **600 MHz variant not rebuilt or gated in v1.7.** Release qualification covers
     the 800 MHz target only. Add dual-clock release gate.

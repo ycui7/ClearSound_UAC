@@ -45,7 +45,10 @@ FLAGS="$FLAGS;-DCSD_SRC_EN=1;-DCSD_SRC_ASYNC"
 # inline through the tool layer, per the warning above.
 if [ -n "${CSD_EXTRA_FLAGS:-}" ]; then FLAGS="$FLAGS;${CSD_EXTRA_FLAGS}"; fi
 
-cmake -B build -DEXTRA_BUILD_FLAGS="$FLAGS" </dev/null > /tmp/src_cmake.log 2>&1 \
+CMAKE_CLOCK=""
+if [ "${CSD_CLOCK_600MHZ:-0}" = "1" ]; then CMAKE_CLOCK="-DCSD_CLOCK_600MHZ=1"; fi
+
+cmake -B build $CMAKE_CLOCK -DEXTRA_BUILD_FLAGS="$FLAGS" </dev/null > /tmp/src_cmake.log 2>&1 \
   || { echo CMAKE-FAIL; tail -20 /tmp/src_cmake.log; exit 1; }
 make -C build -j"$(nproc)" > /tmp/src_make.log 2>&1 \
   || { echo MAKE-FAIL; grep -aiE 'error|mismatch' /tmp/src_make.log | head -20; exit 1; }
