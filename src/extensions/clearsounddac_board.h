@@ -115,7 +115,12 @@ typedef enum
     AUDIOHW_CMD_EQ_GEN_APPLY,
     AUDIOHW_CMD_DSP_STATE_SAVE,
     AUDIOHW_CMD_DSP_STATE_LOAD,
-    AUDIOHW_CMD_DSP_STATE_RESET
+    AUDIOHW_CMD_DSP_STATE_RESET,
+    /* REG-05 MCLK-change pop suppression: analog volume (reg 3) down/up
+     * around the clock switch, executed by the tile[0] I2C owner so the
+     * volume state/caches stay coherent. Appended per positional-enum rule. */
+    AUDIOHW_CMD_CFG_VOL_MIN,
+    AUDIOHW_CMD_CFG_VOL_RESTORE
 } audioHwCmd_t;
 
 /** Starts an I2C master server task. Must be started *before* the tile[1] csd_AudioHwInit calls. 
