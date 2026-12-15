@@ -251,6 +251,7 @@ static unsigned gpio_8d_reset = 0u;   /* boot: codec held in reset, AMP off */
  * AudioHwRemoteTile0 codec server: hook sets req, waits briefly for ack. */
 static unsigned g_pre_reboot_req = 0u;
 static unsigned g_pre_reboot_ack = 0u;
+static unsigned g_boot_ticks = 0u;   /* ms since tile[0] server start, capped */
 
 /* One writer for all four LED ports: render the current display state. */
 static void led_write_words(unsigned v4f, unsigned v4e, unsigned v8d, unsigned d3g)
@@ -340,11 +341,13 @@ static inline void ES9219Q_PLL_REGWRITE(unsigned reg, unsigned val, client inter
  * output stage is silent while the DFU bootloader runs and at the next boot.
  * The next firmware boot re-initialises the codec and enables the amp last. */
 /* Host audio stream state callback (lib_xua endpoint0, tile[0]). Enable the
- * amp only while a stream is active; turns it off when the host stops the
- * stream or resets the bus. Boot and DFU never hear the amp/codec startup. */
+ * amp only while a stream is active AND the boot settle window (1.5 s) has
+ * elapsed; ignore the early enumeration/probe callback that otherwise turns
+ * the amp on while the codec is still coming out of its stale DFU-exit state.
+ * Turns it off when the host stops the stream or resets the bus. */
 void UserAudioStreamState(int inputActive, int outputActive)
 {
-    if (inputActive || outputActive)
+    if ((inputActive || outputActive) && g_boot_ticks > 1500u)
         gpio_8d_reset |= 0x20u;
     else
         gpio_8d_reset &= ~0x20u;
@@ -918,6 +921,7 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
         select{
             case vol_mb_tmr when timerafter(vol_mb_now) :> void:
             {
+                if (g_boot_ticks < 100000u) g_boot_ticks++;
                 if (g_pre_reboot_req && !g_pre_reboot_ack) {
                     unsigned r6 = 0u;
                     ES9219Q_REGREAD (ES9219Q_DOP_N_VOL_RAMP_RATE, r6, i2c);
