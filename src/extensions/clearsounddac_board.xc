@@ -331,6 +331,16 @@ static inline void ES9219Q_PLL_REGWRITE(unsigned reg, unsigned val, client inter
     i2c.write_reg(ES9219Q_SYNC_I2C_DEVICE_ADDR, reg, val);
 }
 
+/* DFU pre-reboot hook (called from lib_xua dfu_user_pre_reboot on tile[0]):
+ * drive AMP_EN low and hold the codec in reset through the port bits so the
+ * output stage is silent while the DFU bootloader runs and at the next boot.
+ * The next firmware boot re-initialises the codec and enables the amp last. */
+void xua_user_pre_reboot(void)
+{
+    gpio_8d_reset = 0u;
+    led_render();
+}
+
 /* The ONE composer for reg 7 (FILTER_SHAPE & SYSTEM_MUTE): filter bits from
  * s_filter_bits, OSF bit from csd_osf_bits(), everything else (mute etc.)
  * from the caller. This is both the single source of truth for the filter
