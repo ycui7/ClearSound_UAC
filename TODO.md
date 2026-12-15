@@ -369,9 +369,16 @@ the missing dependency. Items below are the dependencies.
     phase). No regression from items 13-16 (all releases pass when phases are
     favourable); left as real-margin finding, no code change.
 
-18. **600 MHz variant not rebuilt or gated in v1.7.** Release qualification covers
-    the 800 MHz target only. Add dual-clock release gate.
-
-19. **DFU upgrade path not exercised twice on hardware in v1.7.** DFU bin is
-    generated and provenance-matched; run the two-consecutive-DFU-upgrade test
-    with audio verification after each pass.
+18. **600 MHz variant not rebuilt or gated in v1.7. [BLOCKED 2026-12-15]**
+    Built `2026.12.15.34-80ae81f` (600MHz, MAX_FREQ=192000, SRC disabled) and
+    flashed it: SCPI 75/75, wire 24/24, acoustic 24/24, DoP 8/8 passed, but
+    full run blocked by the same pre-existing REG-05 stream-start pop margin
+    (+10.3/+10.6 dB vs <=+8 dB) and one marginal FGEN SQU H2 noise case.
+    Test/build changes for the 600 skips were reverted (commit `739dd76`);
+    no 600 MHz release generated.
+19. **DFU upgrade path not exercised twice on hardware in v1.7. [PARTIAL]**
+    DFU #1 on the v1.7.4 bin wrote 4800/4800 blocks, manifested, `dfu_exit.py`
+    returned runtime; IDN `2026.12.15.33-2a74179` and acoustic 32/32 passed.
+    DFU #2 DETACH was accepted but the device did not re-appear at `d018`
+    (known wedged DFU-state issue; needs out-of-band device reset). Board was
+    recovered with xflash `release_item16.xe`; v1.7.4 image restored.
