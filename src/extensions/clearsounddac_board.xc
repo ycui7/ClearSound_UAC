@@ -246,7 +246,7 @@ static unsigned led_flt_on = 1;      /* blink phase: D2-B linear-phase flash */
 static unsigned led_tier   = 0;      /* last rate tier */
 /* Last 8D reset word requested by GPIO_WR bank 0; the renderer ORs LED bits
  * on top of it so both intents compose inside the one writer task. */
-static unsigned gpio_8d_reset = CODEC_RELEASE_RESET;
+static unsigned gpio_8d_reset = 0u;   /* boot: codec held in reset, AMP off */
 
 /* One writer for all four LED ports: render the current display state. */
 static void led_write_words(unsigned v4f, unsigned v4e, unsigned v8d, unsigned d3g)
@@ -2138,8 +2138,10 @@ void csd_AudioHwInit(const csd_config_t &config)
     debug_printf("sw_pll_fixed_clock_Done\n");
     delay_milliseconds(1);
 
-    /* Take CODEC out of reset */
-    GPIO_WR(0 , CODEC_RELEASE_RESET);
+    /* Take CODEC out of reset but keep AMP_EN LOW while the codec is
+     * configured and its system mute is asserted; amp is enabled LAST at the
+     * end of this function (boot-pop fix). */
+    GPIO_WR(0 , 0x10u);
     delay_milliseconds(1);
 #ifdef ES9219_USE_PLL_WITH_MCLK
     /* Marginal-PLL boards: start with the PLL enabled; if the chip-ID readback
@@ -2318,6 +2320,10 @@ void csd_AudioHwInit(const csd_config_t &config)
     //    DAC_REGREAD(reg, regVal);
     //     debug_printf("I2C_READ\tAddr: 0x%x\t(%d)\tValue: 0x%x\t(%d)\n", reg, reg, regVal, regVal );
     //}
+    /* Codec configured, clocked and system-muted: enable the amplifier LAST
+     * so the boot transient cannot reach the headphones. */
+    delay_milliseconds(2);
+    GPIO_WR(0, CODEC_RELEASE_RESET);
     csd_audiohw_unlock();
 }
 
