@@ -2613,10 +2613,18 @@ void csd_AudioHwConfig( unsigned samFreq, unsigned mClk, unsigned dsdMode,
 
 void csd_AudioHwConfig_Mute(void){
     csd_audiohw_lock();
-    DAC_REGWRITE    (ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,    (ES9219Q_FILTER_SHAPE | ES9219Q_BYPASS_OSF | ES9219Q_MUTE) );
-    /* Allow ES9219Q soft-mute ramp to reach -inf dB while MCLK/BCLK are still
-     * clean, before AudioHwConfig re-inits the Application PLL or codec regs. */
-    delay_milliseconds(15);
+    /* Volume-ramp pop suppression: the ES9219Q system-mute bit is a SOFT
+     * ramp, not an instant gate. Set VOLUME_RATE[2:0] (reg 6) to its fastest
+     * setting (7: 128*fs/512 dB/s) before asserting MUTE, then wait 20 ms so
+     * the ramp reaches -inf before MCLK/BCLK change. Boot leaves rate 2,
+     * which needs ~340 ms at 48 kHz for full travel -- the old 15 ms wait
+     * ended mid-ramp and changed MCLK while the DAC was still at level. */
+    unsigned r6 = 0u;
+    DAC_REGREAD (ES9219Q_DOP_N_VOL_RAMP_RATE, r6);
+    DAC_REGWRITE(ES9219Q_DOP_N_VOL_RAMP_RATE, (r6 & ~7u) | 7u);
+    DAC_REGWRITE(ES9219Q_FILTER_SHAPE_N_SYSTEM_MUTE,
+                 (ES9219Q_FILTER_SHAPE | ES9219Q_BYPASS_OSF | ES9219Q_MUTE));
+    delay_milliseconds(20);
     csd_audiohw_unlock();
 }
 
@@ -2624,15 +2632,17 @@ void csd_AudioHwConfig_Mute(void){
 void csd_AudioHwConfig_UnMute(void){
     /* Runs after AudioHwConfig on every stream start. Must not override a
      * host mute: re-asserts reg 7 for whatever the host asked for.
-     *
-     * A 150 ms mute-hold here (delay, then RESYNC) was TRIED against the
-     * stream-start pop and REVERTED with data: it made case A WORSE
-     * (-29.5/-30.6 dBFS vs -45.5/-45.8 baseline). The artifact scales with
-     * mute exposure -- a longer muted stretch unmutes into a LOUDER pop --
-     * so this is the unmute ramp itself (reg 14 SOFT_START, never written;
-     * see rig/softstart_probe.py), not a glitch at the mute edge. A hold
-     * here is anti-evidence code; it stays out. */
+     * Ramp up at the fast rate set in Mute (20 ms covers full travel at
+     * 44.1/48 kHz), then restore the boot VOLUME_RATE for ordinary volume
+     * UI. The volume registers themselves are untouched throughout. */
     csd_audiohw_lock();
     DAC_MUTE_RESYNC();
+    delay_milliseconds(20);
+    {
+        unsigned r6 = 0u;
+        DAC_REGREAD (ES9219Q_DOP_N_VOL_RAMP_RATE, r6);
+        DAC_REGWRITE(ES9219Q_DOP_N_VOL_RAMP_RATE,
+                     (r6 & ~7u) | (ES9219Q_VOLUME_RATE & 7u));
+    }
     csd_audiohw_unlock();
 }
