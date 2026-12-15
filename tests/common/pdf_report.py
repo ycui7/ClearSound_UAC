@@ -53,6 +53,7 @@ def build_section_pages(
     ac_rows,
     faults,
     plot_dir,
+    dop_res=None,
 ):
     """Build PIL Image pages for one clock rate (summary + SCPI tree + 2x2 FFT grids)."""
     W, H = 1650, 1275  # 11 x 8.5 in @ 150 DPI (landscape)
@@ -133,6 +134,20 @@ def build_section_pages(
         _draw_table(dr, 50, y, ["Injected Fault", "Result"], f_rows, [650, 350], f_th, f_td, row_h=26)
 
     pages.append(p1)
+
+    # ---------------- DoP Qualification Page ----------------
+    if dop_res:
+        pd = Image.new("RGB", (W, H), (255, 255, 255))
+        dd = ImageDraw.Draw(pd)
+        dop_pass = sum(1 for _, ok, _ in dop_res if ok)
+        dd.text((50, 36), "ClearSound DAC — DoP64/DoP128 Acoustic & PCM<->DoP Switching", fill=(20, 30, 50), font=f_title)
+        dd.text((50, 86), f"Firmware: {fw_idn}   |   {dop_pass}/{len(dop_res)} PASSED", fill=(70, 70, 70), font=f_sub)
+        d_rows = []
+        for name, ok, detail in dop_res:
+            d_rows.append([name, "PASS" if ok else "FAIL", detail])
+        _draw_table(dd, 50, 130, ["Test", "Result", "Detail"], d_rows,
+                    [430, 100, 1000], f_th, f_td, row_h=29)
+        pages.append(pd)
 
     # ---------------- SCPI Tree-Structured Command Result Pages ----------------
     if scpi_res:

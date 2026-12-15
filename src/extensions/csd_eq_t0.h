@@ -32,6 +32,7 @@ void csd_eq_t0_set_vol_off_db8(int db8);
 int  csd_eq_t0_get_vol_off_db8(void);
 
 void csd_eq_t0_poll_config(unsigned ch);
+unsigned csd_eq_t0_run(unsigned ch, unsigned watch);
 unsigned csd_eq_t0_step(unsigned ch);
 unsigned csd_eq_t0_step_dop(unsigned ch);
 unsigned csd_eq_t0_is_engaged(void);

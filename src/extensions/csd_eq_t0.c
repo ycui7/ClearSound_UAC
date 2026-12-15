@@ -336,6 +336,27 @@ unsigned csd_eq_t0_step_dop(unsigned ch)
 
 /* Fast path used at every rate where DoP cannot occur: identical to the
  * pre-DoP worker body (zero extra work at 96 kHz/4096 taps and 384 kHz). */
+unsigned csd_eq_t0_run(unsigned ch, unsigned watch)
+{
+    if (t0_k_seq != t0_applied_seq[ch]) csd_eq_t0_poll_config(ch);
+    if (!watch) {
+        if (!t0_engaged) return 0u;
+        unsigned rd = t0_rd[ch];
+        if (rd == t0_wr_pub) return 0u;
+        unsigned slot = rd & CSD_T0_RING_MASK;
+        int32_t x = (int32_t)t0_rin[slot][ch];
+        if (t0_ready[ch]) {
+            x = filter_fir_s32(&t0_fir_vpu[ch], x);
+        }
+        t0_rout[slot][ch] = (int)x;
+        rd++;
+        t0_rd[ch] = rd;
+        t0_done[ch] = rd;
+        return 1u;
+    }
+    return csd_eq_t0_step_dop(ch);
+}
+
 unsigned csd_eq_t0_step(unsigned ch)
 {
     if (!t0_engaged) return 0u;

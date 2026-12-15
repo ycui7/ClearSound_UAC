@@ -20,6 +20,7 @@ from bitperfect import suite as bp_suite
 from common.config import load_bench_config, stream0_path
 from common.pdf_report import build_pdf_report
 from common.scpi import ScpiMidi
+import dop_suite
 from fgen import suite as fgen_suite
 from regression import suite as reg_suite
 from scpi import suite as scpi_suite
@@ -62,7 +63,7 @@ def main():
     ap.add_argument("--mic", default=cfg["mic_alsa"], help="ALSA device for bench acoustic mic")
     ap.add_argument("--midi", default=cfg["midi_dev"], help="Raw MIDI device for SCPI")
     ap.add_argument("--fs", type=int, nargs="*", help="Subset of sample rates")
-    ap.add_argument("--only", choices=["scpi", "wire", "acoustic", "regression", "fgen"], help="Run only one suite")
+    ap.add_argument("--only", choices=["scpi", "wire", "acoustic", "dop", "regression", "fgen"], help="Run only one suite")
     ap.add_argument("--no-fault-check", action="store_true", help="Skip trailing fault-injection checks")
     ap.add_argument("--plot-dir", default=None, help="Directory to save acoustic FFT PNGs")
     args = ap.parse_args()
@@ -85,6 +86,7 @@ def main():
     scpi_res = None
     bp_rows = None
     ac_rows = None
+    dop_res = None
     faults = None
     try:
         fw_idn = scpi.query("*IDN?")
@@ -107,6 +109,15 @@ def main():
             ac_rows = acoustic_suite.run_suite(scpi, args.dac, args.mic, rates=rates, src_enabled=is_800m, plot_dir=plot_dir)
             all_ok &= print_table("Table 2: Acoustic Loopback (Bench Mic)", ac_rows)
             print(f"\nFFT plots saved to: `{plot_dir}`")
+
+        if args.only in (None, "dop"):
+            dop_res = dop_suite.run_suite(scpi, args.dac, args.mic, rates=rates or None, plot_dir=plot_dir)
+            dop_fails = [r for r in dop_res if not r[1]]
+            print(f"\n### Table 2b: DoP64/DoP128 Acoustic & PCM<->DoP Switching\n")
+            for name, ok, detail in dop_res:
+                print(f"- {'PASS' if ok else 'FAIL'} | {name} | {detail}")
+            print(f"\n**Subtotal**: {len(dop_res) - len(dop_fails)}/{len(dop_res)} PASSED")
+            all_ok &= (len(dop_fails) == 0)
 
         if args.only in (None, "regression"):
             reg_res = reg_suite.run_suite(scpi, args.dac, args.mic, src_enabled=is_800m)
@@ -149,6 +160,7 @@ def main():
         scpi_res=scpi_res,
         bp_rows=bp_rows,
         ac_rows=ac_rows,
+        dop_res=dop_res,
         faults=faults,
         plot_dir=plot_dir,
     )
