@@ -2177,9 +2177,13 @@ void csd_AudioHwInit(const csd_config_t &config)
     debug_printf("sw_pll_fixed_clock_Done\n");
     delay_milliseconds(1);
 
-    /* Take CODEC out of reset but keep AMP_EN LOW while the codec is
-     * configured and its system mute is asserted; amp is enabled LAST at the
-     * end of this function (boot-pop fix). */
+    /* Assert codec reset + amp off for a clean state before releasing reset:
+     * on a DFU-exit soft boot the codec can retain stale clock/ASRC state, and
+     * a short reset pulse left it audible when the amp came on. Hold both low
+     * for 20 ms, then release codec reset while keeping AMP_EN LOW until the
+     * first stream UnMute. */
+    GPIO_WR(0, 0x00u);
+    delay_milliseconds(20);
     GPIO_WR(0 , 0x10u);
     delay_milliseconds(1);
 #ifdef ES9219_USE_PLL_WITH_MCLK
