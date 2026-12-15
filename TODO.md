@@ -346,10 +346,12 @@ the missing dependency. Items below are the dependencies.
     dormant engine cannot overflow if re-enabled. Full suite PASS RC=0
     (`item14_full8.log`, release v1.7.2).
 
-15. **Legacy tile[1] EQ path still present.** Tile[1] EQ ring/task and preset-2
-    handoff branch remain. Release v1.7 skips its per-frame handoff only when SRC
-    does not own the feed; with SRC armed the stale path still sits in the hot
-    loop. Remove/isolate it while preserving SRC feed ownership.
+15. **Legacy tile[1] EQ path still present. [DONE 2026-12-15]**
+    Removed tile[1] bq/fd engine prototypes, `CSD_ENGINE_*` macros and the
+    inline EQ branch from `csd_dsp.xc`; `csd_dsp_eq_task` is now a pure SRC
+    feed pump (resync on config/kernel seq change only, no engine
+    config/engage). Full suite PASS RC=0 (`item15_full.log`) and max-stress
+    8/8 PASS; release v1.7.3.
 
 16. **SRC per-phase input FFT recomputation (throughput).** Share one input FFT
     per block across polyphase phases instead of recomputing per phase; gate
