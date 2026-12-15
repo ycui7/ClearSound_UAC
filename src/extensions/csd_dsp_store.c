@@ -31,8 +31,11 @@
 
 #define CSD_KSTORE __attribute__((section(".dp.bss.large"), aligned(8)))
 
-/* Unused on tile[1] now that EQ runs on tile[0] and csd_dsp_bq points
- * directly at the SCPI staging buffer; kept minimal for linkage. */
-CSD_KSTORE volatile int32_t  csd_k_word[1];
-CSD_KSTORE int32_t  csd_k_live[1];
-CSD_KSTORE int32_t  csd_fir_hist[2][1];
+/* Full contract capacity: csd_dsp_bq.c still declares these arrays at
+ * CSD_KERNEL_MAX_TAPS (4096). The tile[1] engine is currently dormant
+ * (csd_dsp_bq_config() early-returns), so the legacy stores were shrunk to
+ * one word and no longer match the array the dormant code indexes. Restore
+ * the real dimensions so a future re-enable cannot overflow the section. */
+CSD_KSTORE volatile int32_t  csd_k_word[CSD_KERNEL_MAX_TAPS];
+CSD_KSTORE int32_t  csd_k_live[CSD_KERNEL_MAX_TAPS];
+CSD_KSTORE int32_t  csd_fir_hist[2][CSD_KERNEL_MAX_TAPS];

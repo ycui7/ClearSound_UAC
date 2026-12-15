@@ -338,11 +338,12 @@ the missing dependency. Items below are the dependencies.
     `tests/eq_live_upload_gate.py` passes at gain 0.500 across 24 rapid
     4096-tap uploads.
 
-14. **Undersized tile[1] DSP arrays (dormant).** `csd_dsp_store.c` defines
-    `csd_k_live[1]` and `csd_fir_hist[2][1]` while `csd_dsp_bq.c` still references
-    full-size arrays. The engine is dormant (`csd_dsp_bq_config()` early-returns),
-    so no current overflow; fix definitions or delete dead legacy engine. Do not
-    re-enable without fixing.
+14. **Undersized tile[1] DSP arrays (dormant). [DONE 2026-12-15]**
+    `csd_dsp_store.c` defined `csd_k_word[1]`, `csd_k_live[1]`,
+    `csd_fir_hist[2][1]` while `csd_dsp_bq.c` declares full
+    `CSD_KERNEL_MAX_TAPS` (4096) arrays. Restored full dimensions in
+    `.dp.bss.large`; build links (DP reach OK) and the dormant engine cannot
+    overflow if re-enabled.
 
 15. **Legacy tile[1] EQ path still present.** Tile[1] EQ ring/task and preset-2
     handoff branch remain. Release v1.7 skips its per-frame handoff only when SRC
