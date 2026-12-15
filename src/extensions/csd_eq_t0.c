@@ -24,8 +24,16 @@ static unsigned t0_gen_loc;
 static volatile unsigned t0_gen;
 static volatile unsigned t0_engaged;
 
-/* Control plane state (written by AudioHwRemoteTile0 / decouple, read by workers). */
+/* Control plane state (written by AudioHwRemoteTile0 / decouple, read by workers).
+ * Double-buffered kernel store: the control side fills one bank while the
+ * workers can still copy the previously published bank. Bank A stays at its
+ * original .dp.bss address so the hot-object layout does not move; bank B is
+ * appended to the tail-only .dp.bss.large section. */
 static volatile int32_t  t0_k_word[CSD_KERNEL_MAX_TAPS] __attribute__((aligned(8)));
+static volatile int32_t  t0_k_word_b[CSD_KERNEL_MAX_TAPS]
+    __attribute__((section(".dp.bss.large"), aligned(8)));
+static volatile unsigned t0_k_ws  __attribute__((section(".dp.bss.large")));
+static volatile unsigned t0_k_pub __attribute__((section(".dp.bss.large")));
 static volatile unsigned t0_k_taps = 1u;
 static volatile unsigned t0_k_en   = 0u; /* 0 = unity bypass, 1 = user kernel */
 static volatile unsigned t0_eq_en  = 1u;
@@ -146,10 +154,29 @@ unsigned csd_eq_t0_poll_rate_change(void)
     return t0_pending_hz;
 }
 
+static inline volatile int32_t *t0_k_bank(unsigned sel)
+{
+    return sel ? t0_k_word_b : t0_k_word;
+}
+
+/* Publish the bank currently being filled, then switch the fill bank. Always
+ * called on the single control writer; workers snapshot t0_k_pub after they
+ * observe the new sequence number. */
+static void t0_k_publish(unsigned taps, unsigned en)
+{
+    t0_k_taps = taps;
+    t0_k_en = en;
+    t0_k_pub = t0_k_ws;
+    t0_k_ws ^= 1u;
+    __asm__ __volatile__("" ::: "memory");
+    t0_k_seq++;
+}
+
 void csd_eq_t0_reload_from_flash(unsigned hz)
 {
     unsigned taps = 0u;
-    if (csd_eq_flash_load(hz, &taps, (int *)t0_k_word, CSD_KERNEL_MAX_TAPS)) {
+    volatile int32_t *dst = t0_k_bank(t0_k_ws);
+    if (csd_eq_flash_load(hz, &taps, (int *)dst, CSD_KERNEL_MAX_TAPS)) {
         t0_eq_vol_off_db8 = csd_eq_flash_get_vol_off_db8();
         csd_eq_t0_coef_commit(taps);
     }
@@ -160,9 +187,10 @@ void csd_eq_t0_persist_cur(void)
     unsigned hz = t0_cur_hz;
     if (hz == 0u) hz = 48000u;
     unsigned taps = t0_k_taps;
+    volatile int32_t *src = t0_k_bank(t0_k_pub);
     if (t0_k_en && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
         csd_eq_flash_set_vol_off_db8(t0_eq_vol_off_db8);
-        csd_eq_flash_save(hz, taps, (const int *)t0_k_word);
+        csd_eq_flash_save(hz, taps, (const int *)src);
     }
 }
 
@@ -175,10 +203,14 @@ void csd_eq_t0_save_rate(unsigned hz, unsigned taps)
 {
     if (taps == 0u || taps > CSD_KERNEL_MAX_TAPS) return;
     csd_eq_flash_set_vol_off_db8(t0_eq_vol_off_db8);
-    csd_eq_flash_save(hz, taps, (const int *)t0_k_word);
+    volatile int32_t *src = t0_k_bank(t0_k_ws);
+    csd_eq_flash_save(hz, taps, (const int *)src);
     unsigned cur = t0_cur_hz ? t0_cur_hz : 48000u;
     if (hz == cur) {
         csd_eq_t0_coef_commit(taps);
+    } else if (t0_k_ws == t0_k_pub) {
+        /* Do not fill the live bank for a non-current rate. */
+        t0_k_ws ^= 1u;
     }
 }
 
@@ -190,35 +222,30 @@ void csd_eq_t0_set_dsd(unsigned dsd)
 void csd_eq_t0_coef_write(unsigned idx, int val)
 {
     if (idx < CSD_KERNEL_MAX_TAPS) {
-        t0_k_word[idx] = (int32_t)val;
+        volatile int32_t *dst = t0_k_bank(t0_k_ws);
+        dst[idx] = (int32_t)val;
     }
 }
 
 void csd_eq_t0_coef_commit(unsigned taps)
 {
     if (taps == 0u || taps > CSD_KERNEL_MAX_TAPS) return;
-    t0_k_taps = taps;
-    t0_k_en = 1u;
-    t0_k_seq++;
+    t0_k_publish(taps, 1u);
 }
 
 void csd_eq_t0_coef_restore(void)
 {
-    t0_k_en = 0u;
-    t0_k_taps = 1u;
-    t0_k_word[0] = 0x40000000;
+    t0_k_bank(t0_k_ws)[0] = 0x40000000;
     t0_eq_vol_off_db8 = 0;
-    t0_k_seq++;
+    t0_k_publish(1u, 0u);
 }
 
 void csd_eq_t0_set_en(unsigned en)
 {
     t0_eq_en = en ? 1u : 0u;
     if (!t0_eq_en) {
-        t0_k_en = 0u;
-        t0_k_taps = 1u;
-        t0_k_word[0] = 0x40000000;
-        t0_k_seq++;
+        t0_k_bank(t0_k_ws)[0] = 0x40000000;
+        t0_k_publish(1u, 0u);
     } else if (!t0_k_en) {
         unsigned hz = t0_cur_hz ? t0_cur_hz : 48000u;
         csd_eq_t0_reload_from_flash(hz);
@@ -246,8 +273,9 @@ void csd_eq_t0_poll_config(unsigned ch)
     unsigned taps = t0_k_taps;
     t0_live_taps[ch] = 0u;
     if (en && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
+        volatile int32_t *src = t0_k_bank(t0_k_pub);
         for (unsigned i = 0u; i < taps; i++) {
-            t0_k_live[ch][i] = t0_k_word[i];
+            t0_k_live[ch][i] = src[i];
         }
         memset(t0_fir_hist[ch], 0, sizeof t0_fir_hist[ch]);
         filter_fir_s32_init(&t0_fir_vpu[ch], t0_fir_hist[ch], taps, t0_k_live[ch], 0);

@@ -330,12 +330,13 @@ the missing dependency. Items below are the dependencies.
 
 ## Post-v1.7 audit items (added 2026-12-15; owner directive: one by one, release each on full PASS)
 
-13. **EQ kernel upload race (single-buffered `t0_k_word`).** `EQ:KERnel:LOAD` can
-    run while audio is streaming; a tile[0] worker can copy a partly overwritten
-    kernel while the old sequence number is still valid. Fix with a true
-    double-buffered kernel bank publish/select; add a live-upload stress gate
-    (upload while streaming, require exact filter output and no torn kernel).
-    Prepared patch: `/tmp/item3_kernel_doublebuf.patch` (unapplied).
+13. **EQ kernel upload race (single-buffered `t0_k_word`). [DONE 2026-12-15]**
+    `EQ:KERnel:LOAD` can run while audio is streaming; a tile[0] worker can copy
+    a partly overwritten kernel while the old sequence number is still valid.
+    Fixed with double-buffered kernel banks (bank A in place, bank B in
+    `.dp.bss.large`; publish/select at commit); live-upload stress gate
+    `tests/eq_live_upload_gate.py` passes at gain 0.500 across 24 rapid
+    4096-tap uploads.
 
 14. **Undersized tile[1] DSP arrays (dormant).** `csd_dsp_store.c` defines
     `csd_k_live[1]` and `csd_fir_hist[2][1]` while `csd_dsp_bq.c` still references
