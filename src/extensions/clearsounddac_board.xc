@@ -742,6 +742,11 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
  * printed once, assistant blocked at its first send). */
 [[combinable]] void AudioHwRemoteTile0(chanend c[n], unsigned n, client interface i2c_master_if i2c)
 {
+    /* Boot safety FIRST: drive AMP_EN low and hold the codec in reset before
+     * any slow startup work (the QSPI serial read below). gpio_8d_reset starts
+     * at 0; this call makes that state visible on the pins immediately. */
+    led_render();
+
     /* ---- Volume mixer (bring-over a5bc0ed, adapted): this task is the SOLE
      * writer of codec volume regs 3/15/16 after boot and the sole owner of
      * everything below.
