@@ -733,6 +733,9 @@ static void src_reconfigure_inner(void)
         if (ph->data_words > CSD_SRC_MAX_DATA_WORDS) return;
         if (ph->td_block_length + 1u < ph->taps_per_block + ph->frame_advance)
             return;   /* valid-output window must cover frame_advance */
+        if (p > 0u && (ph->td_block_length != bank->phases[0].td_block_length ||
+                       ph->block_count != bank->phases[0].block_count))
+            return;   /* shared input FFT requires one geometry per bank */
         src_filter[p].coef_blocks     = (bfp_complex_s32_t *)ph->coef_blocks;
         src_filter[p].td_block_length = ph->td_block_length;
         src_filter[p].block_count     = ph->block_count;
@@ -961,14 +964,20 @@ unsigned csd_src_worker_r_step(void)
     const unsigned R = s_r_R;
     const csd_src_bank_t *bank = s_r_bank;
     int32_t *q = src_qp[1];
+    /* All phases of a bank consume the same input history and geometry, so
+     * one forward FFT per block serves every phase; only the filter differs. */
+    fd_block_fir_add_data(src_in[1], &src_data[0][1]);
     for (unsigned p = 0u; p < R; p++) {
-        fd_block_fir_add_data(src_in[1], &src_data[p][1]);
-        fd_block_fir_compute(src_scratch_r, &src_data[p][1], &src_filter[p]);
+        fd_block_fir_compute(src_scratch_r, &src_data[0][1], &src_filter[p]);
         const int32_t *v = &src_scratch_r[bank->phases[p].frame_overlap];
         for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
             q[(base + ((j << shift) + p)) & src_ring_mask] = v[j];
-            const unsigned r = (s_xt_out_blk + ((j << shift) + p)) & (CSD_XT_ROWS - 1u);
-            s_xt_out[r][1] = v[j];
+        }
+        if (s_probe_on) {
+            for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
+                const unsigned r = (s_xt_out_blk + ((j << shift) + p)) & (CSD_XT_ROWS - 1u);
+                s_xt_out[r][1] = v[j];
+            }
         }
     }
     s_r_done = k;
@@ -1209,38 +1218,39 @@ void csd_src_feed(int l, int r)
     csd_src_kick_r(base, shift, R, bank);
     for (unsigned c = 0u; c < 1u; c++) {
         int32_t *q = src_qp[c];
+        if (s_probe_headc == 999999u) {
+            s_probe_headc = (unsigned)src_data[0][0].head_index;
+            s_probe_datac = (unsigned)((int32_t *)src_data[0][0].data_blocks[0].data)[0];
+        }
+        /* One forward FFT per block/channel; every phase shares this input
+         * history and only its own filter coefficients differ. */
+        s_pc = 0u;
+        s_in_pc = 1u;
+        /* dp144 REVERT: post-accept boundary-entry latch (see the
+         * s_probe_bnd_* definitions). Gated on s_probe_feedoff so it
+         * arms exactly at capture accept on the device AND in the
+         * xsim oracle (the harness sets s_probe_feedoff = feedoff),
+         * sharing this one code path. */
+        if (s_probe_feedoff && s_probe_bnd_done < 2u) {
+            const unsigned bk = s_probe_bnd_done;
+            unsigned h0 = 2166136261u, h1 = 2166136261u;
+            s_probe_bnd_feed[bk] = s_feed_abs;
+            s_probe_bnd_pop[bk] = s_pop_clock;
+            for (unsigned i = 0u; i < (unsigned)CSD_SRC_FRAME_ADVANCE; i++) {
+                h0 = (h0 ^ (unsigned)src_in[0][i]) * 16777619u;
+                h1 = (h1 ^ (unsigned)src_in[1][i]) * 16777619u;
+            }
+            s_probe_bnd_wc0[bk] = h0;
+            s_probe_bnd_wc1[bk] = h1;
+            s_probe_bnd_head[bk] = (unsigned)src_data[0][0].head_index;
+            s_probe_bnd_fa[bk] = bank->phases[0].frame_overlap;
+        }
+        fd_block_fir_add_data(src_in[c], &src_data[0][c]);
         for (unsigned p = 0u; p < R; p++) {
             s_pc = (p << 1) | c;
-            s_in_pc = 1u;
-            if (c == 0u && p == 0u && s_probe_headc == 999999u) {
-                s_probe_headc = (unsigned)src_data[0][0].head_index;
-                s_probe_datac = (unsigned)((int32_t *)src_data[0][0].data_blocks[0].data)[0];
-            }
-            /* dp144 REVERT: post-accept boundary-entry latch (see the
-             * s_probe_bnd_* definitions). Gated on s_probe_feedoff so it
-             * arms exactly at capture accept on the device AND in the
-             * xsim oracle (the harness sets s_probe_feedoff = feedoff),
-             * sharing this one code path. */
-            if (c == 0u && p == 0u && s_probe_feedoff
-                && s_probe_bnd_done < 2u) {
-                const unsigned bk = s_probe_bnd_done;
-                unsigned h0 = 2166136261u, h1 = 2166136261u;
-                s_probe_bnd_feed[bk] = s_feed_abs;
-                s_probe_bnd_pop[bk] = s_pop_clock;
-                for (unsigned i = 0u; i < (unsigned)CSD_SRC_FRAME_ADVANCE; i++) {
-                    h0 = (h0 ^ (unsigned)src_in[0][i]) * 16777619u;
-                    h1 = (h1 ^ (unsigned)src_in[1][i]) * 16777619u;
-                }
-                s_probe_bnd_wc0[bk] = h0;
-                s_probe_bnd_wc1[bk] = h1;
-                s_probe_bnd_head[bk] = (unsigned)src_data[0][0].head_index;
-                s_probe_bnd_fa[bk] = bank->phases[0].frame_overlap;
-            }
-            fd_block_fir_add_data(src_in[c], &src_data[p][c]);
-            fd_block_fir_compute(src_scratch, &src_data[p][c], &src_filter[p]);
-            s_in_pc = 0u;
+            fd_block_fir_compute(src_scratch, &src_data[0][c], &src_filter[p]);
             /* dp144 REVERT: compute-output latch, same boundary gate. */
-            if (c == 0u && p == 0u && s_probe_feedoff
+            if (p == 0u && s_probe_feedoff
                 && s_probe_bnd_done < 2u) {
                 const unsigned bk = s_probe_bnd_done;
                 const int32_t *sv = &src_scratch[s_probe_bnd_fa[bk]];
@@ -1281,20 +1291,23 @@ void csd_src_feed(int l, int r)
             const int32_t *v = &src_scratch[bank->phases[p].frame_overlap];
             for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
                 q[(base + ((j << shift) + p)) & src_ring_mask] = v[j];
+                if (c == 0u && p == 0u && s_probe_qw_n < 64u) {
+                    s_probe_qwpop[s_probe_qw_n] = s_pop_clock; s_probe_qw_n++;
+                }
+            }
+            if (s_probe_on) {
                 /* BENCH RECORDER: take the emitted word from the compute window
                  * itself -- a ring read-back can show a rotated block view and
                  * scramble the phase interleave. */
-                {
+                for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
                     const unsigned r = (s_xt_out_blk + ((j << shift) + p))
                                      & (CSD_XT_ROWS - 1u);
                     if (c == 0u) s_xt_out[r][0] = v[j];
                     else         s_xt_out[r][1] = v[j];
                 }
-                if (c == 0u && p == 0u && s_probe_qw_n < 64u) {
-                    s_probe_qwpop[s_probe_qw_n] = s_pop_clock; s_probe_qw_n++;
-                }
             }
         }
+        s_in_pc = 0u;
         if (c == 0u) {
             s_feed_qaddr = (unsigned)(uintptr_t)src_qp[0];
             s_feed_tile  = (unsigned)get_local_tile_id();
@@ -1345,14 +1358,16 @@ void csd_src_feed(int l, int r)
      * (j << shift) + p. One run then answers "did the engine get the stream"
      * and "did the engine's compute equal conv(input, h_p)" without the USB
      * capture path. */
-    for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
-        const unsigned r = (s_xt_in_tot++) & (CSD_XT_ROWS - 1u);
-        s_xt_in[r][0] = src_in[0][j];
-        s_xt_in[r][1] = src_in[1][j];
+    if (s_probe_on) {
+        for (unsigned j = 0u; j < CSD_SRC_FRAME_ADVANCE; j++) {
+            const unsigned r = (s_xt_in_tot++) & (CSD_XT_ROWS - 1u);
+            s_xt_in[r][0] = src_in[0][j];
+            s_xt_in[r][1] = src_in[1][j];
+        }
+        s_xt_out_blk = (s_xt_out_blk + fill) & (CSD_XT_ROWS - 1u);
+        s_xt_out_tot += fill;
+        if (s_xt_out_tot > 0x7fffffffu) { s_xt_out_tot = CSD_XT_ROWS; s_xt_out_blk = 0u; }
     }
-    s_xt_out_blk = (s_xt_out_blk + fill) & (CSD_XT_ROWS - 1u);
-    s_xt_out_tot += fill;
-    if (s_xt_out_tot > 0x7fffffffu) { s_xt_out_tot = CSD_XT_ROWS; s_xt_out_blk = 0u; }
     const unsigned dt = csd_src_now() - t0;
     if (g_csd_probe_mask & 16u) { g_csd_eq_stage = 4u; } /* REVERT(dp201):
      * compute done, back in feed body; bit4-gated per dp202 lean-gate */
