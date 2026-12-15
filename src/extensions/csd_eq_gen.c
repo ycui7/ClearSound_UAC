@@ -331,7 +331,9 @@ static int q30_mag_to_comp_db8(int64_t mag)
     int64_t f = (mag - Q30) >> 14; /* Q16 in [0, 65536) */
     int64_t f2 = (f * f) >> 16;
     int64_t f3 = (f2 * f) >> 16;
-    int64_t frac = ((94548LL * f - 47274LL * f2 + 23637LL * f3) >> 16); /* Q16 */
+    /* Degree-3 minimax fit to log2(1+F) on F in [0,1), coefficients in Q16.
+     * (LS/Remez balance: max error 7.8e-4 in log2 units -> 1.2 units in 8.8 dB.) */
+    int64_t frac = ((93363LL * f - 38618LL * f2 + 10842LL * f3) >> 16); /* Q16 */
     int64_t log2_q16 = ((int64_t)exp2 << 16) + frac;
     /* -20 * log10(2) * 256 = -1541.2736 -> -1541 */
     int db8 = (int)((-1541LL * log2_q16 + (log2_q16 < 0 ? -32768LL : 32768LL)) >> 16);
@@ -384,8 +386,21 @@ static void synth_for_fs(unsigned hz)
         }
     }
 
-    int64_t mag1k = g_phase_lin ? (re1k < 0 ? -re1k : re1k)
-                                : q30_sqrt(q30_mul(re1k, re1k) + q30_mul(im1k, im1k));
+    int64_t mag1k;
+    if (g_phase_lin) {
+        mag1k = (re1k < 0 ? -re1k : re1k);
+    } else {
+        /* Sums over 4096 taps can exceed Q30 by >2x; scale before squaring
+         * so re^2/im^2 stay within signed 64-bit, then restore the exponent. */
+        int sh = 0;
+        while (re1k > Q30 || re1k < -Q30 || im1k > Q30 || im1k < -Q30) {
+            re1k >>= 1;
+            im1k >>= 1;
+            sh++;
+        }
+        mag1k = q30_sqrt(q30_mul(re1k, re1k) + q30_mul(im1k, im1k));
+        if (sh > 0) mag1k <<= sh;
+    }
     csd_eq_t0_set_vol_off_db8(q30_mag_to_comp_db8(mag1k));
     csd_eq_t0_save_rate(hz, taps);
 }
