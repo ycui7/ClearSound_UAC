@@ -83,7 +83,7 @@ def _fft_peak_and_spur(x, fs):
     return pk_hz, pk_db, spur_db
 
 
-def run_suite(scpi, alsa_dev, fs=48000):
+def run_suite(scpi, alsa_dev, fs=48000, max_fs=384000):
     results = []
 
     def rec(name, ok, detail):
@@ -288,6 +288,8 @@ def run_suite(scpi, alsa_dev, fs=48000):
             (352800, 50000.0),
             (384000, 75000.0),
         ]:
+            if r_fs > max_fs:
+                continue
             # Exact FFT bin center for N=16384 to eliminate Hanning scalloping
             r_tone = round(target_hz * 16384.0 / r_fs) * r_fs / 16384.0
             scpi.send("OUTPut OFF")
