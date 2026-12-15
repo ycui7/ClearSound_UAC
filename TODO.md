@@ -382,3 +382,14 @@ the missing dependency. Items below are the dependencies.
     DFU #2 DETACH was accepted but the device did not re-appear at `d018`
     (known wedged DFU-state issue; needs out-of-band device reset). Board was
     recovered with xflash `release_item16.xe`; v1.7.4 image restored.
+
+20. **Boot and DFU acoustic output glitches. [FIXED 2026-12-15]**
+    Acoustic loopback captured a real burst at boot (~-23 dBFS RMS, peak 0.28)
+    and at DFU exit on the bench CSD. Root causes: AMP_EN high during init and
+    during the host stream callback; codec not muted/reset across DFU reboot.
+    Fix: boot holds codec reset/AMP low 20 ms and keeps AMP low through init;
+    `UserAudioStreamState` enables AMP only for active host streams after a
+    1.5 s boot settle; `xua_user_pre_reboot` (lib_xua 54f289af hook) drives
+    AMP/codec low and asserts fast reg-7 mute before DFU reboot. After fix:
+    boot max 0.0047, DFU-exit max 0.0065 (both at ambient floor). Full suite
+    PASS RC=0 (`item18_bootdfu_full.log`); release v1.7.6.
