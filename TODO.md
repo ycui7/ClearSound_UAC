@@ -360,15 +360,15 @@ the missing dependency. Items below are the dependencies.
     `s_xt_out`/probe stores gated on probe. Full suite PASS RC=0
     (`item16_full3.log`) and max-stress 8/8 PASS; release v1.7.4.
 
-17. **REG-05 MCLK-change pop suppression is marginal. [DIAGNOSED 2026-12-15]**
-    Not bench noise: per-event capture shows a real stream-start click aligned
-    at +36..40 ms after every `aplay` launch; peaks vary -59.6..-67.9 dBFS over
-    a -70..-71 dBFS ambient (delta -1..+11.5 dB). The existing mute/unmute
-    pop-suppression path has a real ~-60 dBFS transient at stream start, so
-    an 8 dB ambient-relative threshold is marginal (passes/fails on event
-    phase). No regression from items 13-16 (all releases pass when phases are
-    favourable); left as real-margin finding, no code change.
-
+17. **REG-05 MCLK-change pop suppression. [FIXED 2026-12-15]**
+    Real stream-start/MCLK pop diagnosed: boot VOLUME_RATE=2 needs ~340 ms
+    at 48 kHz for a full soft-mute ramp, so the old 15 ms wait ended mid-ramp,
+    and the analog volume reg 3 stayed at 0 dB through the clock switch.
+    Fix: set reg 6 rate 7 (fastest), assert mute, wait 20 ms, drive analog
+    reg 3 to -24 dB via tile[0] owner; after config restore volume through
+    `vol_apply_all` (live state), unmute, wait 20 ms, restore rate 2.
+    Full suite PASS RC=0 (`item17_fix_full2.log`), REG-05 delta +0.3 dB
+    (repeated direct captures <= +0.9 dB); release v1.7.5.
 18. **600 MHz variant not rebuilt or gated in v1.7. [BLOCKED 2026-12-15]**
     Built `2026.12.15.34-80ae81f` (600MHz, MAX_FREQ=192000, SRC disabled) and
     flashed it: SCPI 75/75, wire 24/24, acoustic 24/24, DoP 8/8 passed, but
