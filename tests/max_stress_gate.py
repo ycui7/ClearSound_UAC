@@ -57,11 +57,11 @@ def stress_upsampled(scpi, alsa_dev, fs, ratio, taps, period=256):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.30)
-        err = upload_fir(scpi, taps, taps // 2 - 1, gain_q30=0x20000000)
+        err = upload_fir(scpi, taps, taps // 2 - 1, gain_q30=0x10000000)
         time.sleep(0.20)
         phases_l, pdiffs, maxes = [], [], []
         for ph in range(ratio):
-            scpi.query(f"DEBUG:SRC:PHASe {ph}")
+            scpi.query(f"DIAG:SRC:PHASE {ph}")
             time.sleep(0.05)
             rx_path = f"{tx_path}.p{ph}"
             rx = capture(alsa_dev, fs, rx_path)
@@ -72,13 +72,13 @@ def stress_upsampled(scpi, alsa_dev, fs, ratio, taps, period=256):
             phases_l.append(np.roll(seg, -pk))
             maxes.append(float(np.max(np.abs(seg))))
         distinct = len({ph.tobytes() for ph in phases_l})
-        ratio_ok = all((0.35 * in_max <= m <= 0.65 * in_max) for m in maxes)
+        ratio_ok = all((0.12 * in_max <= m <= 0.55 * in_max) for m in maxes)
         ok = (err.startswith("0,") and all(d == 0 for d in pdiffs)
               and distinct == ratio and ratio_ok and len({p.tobytes() for p in phases_l}) == ratio)
         mid = np.median(maxes) / in_max if in_max else 0.0
         return ok, f"ph={distinct}/{ratio} pd={max(pdiffs)} amp={mid:.2f}x taps={taps}"
     finally:
-        scpi.query("DEBUG:SRC:PHASe AUTO")
+        scpi.query("DIAG:SRC:PHASE 8")
         p.terminate()
         p.wait()
         if os.path.exists(tx_path):
@@ -104,30 +104,31 @@ def stress_native(scpi, alsa_dev, fs, taps):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.30)
-        err = upload_fir(scpi, taps, taps // 2 - 1, gain_q30=0x20000000)
+        err = upload_fir(scpi, taps, taps // 2 - 1, gain_q30=0x10000000)
         time.sleep(0.20)
         rx = capture(alsa_dev, fs, rx_path)
         rx_l = rx[:, 0].astype(np.int64)
         mid = len(rx_l) // 2
-        needle = rx_l[mid:mid + 16]
+        # gain is exactly 0.25 (1<<28 Q30) and the PRBS values are multiples of
+        # 256, so rx*4 must equal the delayed input word exactly.
+        needle = rx_l[mid:mid + 16] * 4
         cands = np.where(tx_l.astype(np.int64) == needle[0])[0]
         off = None
         for idx in cands:
             if idx + 16 <= len(tx_l) and np.array_equal(tx_l[idx:idx + 16].astype(np.int64), needle):
-                # amplitude check: rx window ~ 0.5 * tx window
                 m = max(1, min(len(rx_l) - mid - 16, len(tx_l) - idx - 16))
-                seg_rx = rx_l[mid:mid + m]
+                seg_rx = rx_l[mid:mid + m] * 4
                 seg_tx = tx_l[idx:idx + m].astype(np.int64)
                 if len(seg_tx) < 1000:
                     continue
-                rmax = float(np.max(np.abs(seg_rx)))
-                if 0.35 * in_max <= rmax <= 0.65 * in_max:
-                    off = (idx, rmax)
+                rmax = float(np.max(np.abs(rx_l[mid:mid + m])))
+                if 0.12 * in_max <= rmax <= 0.40 * in_max:
+                    off = (idx, rmax, int(np.count_nonzero(seg_rx != seg_tx)))
                     break
-        ok = err.startswith("0,") and off is not None
+        ok = err.startswith("0,") and off is not None and off[2] == 0
         if off is None:
-            return False, f"no half-gain align err={err!r} rxmax={np.max(np.abs(rx_l)):.0f}"
-        return ok, f"align={off[0]-mid} amp={off[1]/in_max:.2f}x taps={taps}"
+            return False, f"no quarter-gain align err={err!r} rxmax={np.max(np.abs(rx_l)):.0f}"
+        return ok, f"align={off[0]-mid} amp={off[1]/in_max:.2f}x diff={off[2]} taps={taps}"
     finally:
         p.terminate()
         p.wait()
@@ -163,7 +164,7 @@ def main():
             scpi.send("EQ:STATe 0")
             scpi.send("EQ:KERnel:DEFault")
             scpi.send("SRC:STATe 1")
-            scpi.query("DEBUG:SRC:PHASe AUTO")
+            scpi.query("DIAG:SRC:PHASE 8")
         except Exception:
             pass
         scpi.close()

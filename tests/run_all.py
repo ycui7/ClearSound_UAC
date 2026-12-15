@@ -135,7 +135,7 @@ def main():
         elif not all_ok:
             print("\nSkipping fault-injection self-test because functional cases failed.")
 
-        scpi.send("DEBUG:SRC:PHASe AUTO")
+        scpi.send("DIAG:SRC:PHASE 8")
         if is_800m:
             scpi.send("SRC:STATe 1")
     finally:

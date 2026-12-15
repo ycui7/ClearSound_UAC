@@ -74,6 +74,57 @@ def eq_gain_probe(scpi, alsa_dev, fs):
                 os.unlink(fp)
 
 
+def mono_eq_gain(scpi, alsa_dev, fs, taps):
+    """Play a 1 kHz tone with identical L and R channels (mono-like), upload a
+    gain-0.5 kernel live and return the ADC1 loopback RMS ratio. Catches a DoP
+    detector that false-triggers on repeated marker bytes in real audio."""
+    scpi.send("SRC:STATe 0")
+    scpi.send("EQ:STATe 1")
+    scpi.send("EQ:KERnel:DEFault")
+    bounce_rate(alsa_dev, fs)
+    n = int(fs * 2.4)
+    t = np.arange(n, dtype=np.float64) / fs
+    amp = 0.1 * (1 << 31)
+    s = np.round(amp * np.sin(2 * np.pi * 1000.0 * t)).astype(np.int32)
+    st = np.column_stack([s, s]).astype(np.int32).ravel()
+    tx = tempfile.NamedTemporaryFile(suffix=".raw", delete=False)
+    st.tofile(tx)
+    tx.close()
+    rx_path = tx.name + ".rx"
+    try:
+        scpi.send("DIAG:I2S:LOOPback 1")
+        p = subprocess.Popen(
+            ["aplay", "-D", alsa_dev, "-f", "S32_LE", "-c", "2",
+             "-r", str(fs), "-t", "raw", tx.name],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.30)
+        upload_fir(scpi, taps, taps // 2 - 1, gain_q30=0x20000000)
+        time.sleep(0.25)
+        rx = capture(alsa_dev, fs, rx_path)
+        p.wait(timeout=4)
+        rxl = rx[:, 0].astype(np.float64)
+        inp = s[4096:4096 + 20000].astype(np.float64)
+        mid = len(rxl) // 2
+        seg = rxl[mid:mid + 20000]
+        return float(np.sqrt(np.mean(seg * seg)) / (np.sqrt(np.mean(inp * inp)) + 1e-9))
+    finally:
+        try:
+            scpi.send("DIAG:I2S:LOOPback 0")
+        except Exception:
+            pass
+        for fp in (tx.name, rx_path):
+            if os.path.exists(fp):
+                os.unlink(fp)
+
+
+def capture(alsa_dev, fs, path):
+    subprocess.run(
+        ["arecord", "-D", alsa_dev, "-f", "S32_LE", "-c", "2",
+         "-r", str(fs), "-t", "raw", "-d", "1", path],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    return np.fromfile(path, dtype=np.int32).reshape(-1, 2)
+
+
 def read_dsd_modes(scpi, alsa_dev, fs, raw_path, need=5):
     p = subprocess.Popen(
         ["aplay", "-D", alsa_dev, "-f", "S32_LE", "-c", "2",
@@ -140,12 +191,19 @@ def main():
         on_latched = any(m == 1 for m in modes_on)
         print(f"DoP EQ-on  (tile0):   dsdMode={modes_on} latched={on_latched} aplay_err={err_on!r}")
         ok_all &= on_latched
+
+        # Non-DoP control: mono-like 1 kHz audio must never trigger bypass.
+        for mono_fs, mono_taps in ((176400, 192), (384000, 64)):
+            r = mono_eq_gain(scpi, args.dac, mono_fs, mono_taps)
+            good = 0.44 <= r <= 0.56
+            print(f"EQ mono-tone {mono_fs} Hz: gain={r:.3f} active={good}")
+            ok_all &= good
     finally:
         try:
             scpi.send("EQ:STATe 0")
             scpi.send("EQ:KERnel:DEFault")
             scpi.send("SRC:STATe 1")
-            scpi.send("DEBUG:SRC:PHASe AUTO")
+            scpi.send("DIAG:SRC:PHASE 8")
         except Exception:
             pass
         scpi.close()

@@ -90,7 +90,7 @@ def test_upsampled(scpi, alsa_dev, fs, ratio, eq_on, taps, period=256, stuck_pha
     try:
         for ph in range(ratio):
             req_ph = 0 if stuck_phase else ph
-            _ = scpi.query(f"DEBUG:SRC:PHASe {req_ph}")
+            _ = scpi.query(f"DIAG:SRC:PHASE {req_ph}")
             time.sleep(0.05)
             rx_path = f"{tx_path}.p{ph}"
             subprocess.run(
@@ -109,7 +109,7 @@ def test_upsampled(scpi, alsa_dev, fs, ratio, eq_on, taps, period=256, stuck_pha
             phases_l.append(np.roll(seg_l, -pk))
             phases_r.append(np.roll(seg_r, -pk))
     finally:
-        scpi.send("DEBUG:SRC:PHASe AUTO")
+        scpi.send("DIAG:SRC:PHASE 8")
         p.terminate()
         p.wait()
         if os.path.exists(tx_path):
