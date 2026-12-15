@@ -129,7 +129,7 @@ def main():
             all_ok &= (len(reg_fails) == 0)
 
         if args.only in (None, "fgen"):
-            fgen_res = fgen_suite.run_suite(scpi, args.dac, max_fs=384000 if is_800m else 192000)
+            fgen_res = fgen_suite.run_suite(scpi, args.dac)
             fgen_fails = [r for r in fgen_res if not r[1]]
             print(f"\n### Table 4: 33220A-Compatible FGEN Suite\n")
             print(f"**Subtotal**: {len(fgen_res) - len(fgen_fails)}/{len(fgen_res)} PASSED")
