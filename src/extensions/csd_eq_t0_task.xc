@@ -11,7 +11,9 @@ static void csd_eq_t0_worker(unsigned ch)
     unsigned deadline = 0u;
     while (1) {
         csd_eq_t0_poll_config(ch);
-        if (!csd_eq_t0_step(ch)) {
+        unsigned n = csd_eq_t0_watch ? csd_eq_t0_step_dop(ch)
+                                     : csd_eq_t0_step(ch);
+        if (!n) {
             unsigned wait = csd_eq_t0_is_engaged() ? 20u : 100u;
             t :> deadline;
             select { case t when timerafter(deadline + wait) :> void: break; }

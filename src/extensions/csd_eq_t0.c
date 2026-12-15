@@ -57,12 +57,23 @@ unsigned csd_eq_t0_stage_r;
 
 static unsigned t0_dop_marker(unsigned s)
 {
-    unsigned b3 = (s >> 24) & 0xffu;
+    unsigned b3 = s >> 24;
     if (b3 == 0x05u || b3 == 0xFAu) return b3;
-    unsigned b0 = s & 0xffu;
-    unsigned b2 = (s >> 16) & 0xffu;
-    if (b0 == b2 && (b0 == 0x05u || b0 == 0xFAu)) return b0;
+    unsigned lo = s & 0xffu;
+    if (lo == 0x05u || lo == 0xFAu) {
+        if (lo == ((s >> 16) & 0xffu)) return lo;
+    }
     return 0u;
+}
+
+static void t0_dop_restart(unsigned ch)
+{
+    unsigned taps = t0_live_taps[ch];
+    if (t0_ready[ch] && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
+        memset(t0_fir_hist[ch], 0, sizeof t0_fir_hist[ch]);
+        filter_fir_s32_init(&t0_fir_vpu[ch], t0_fir_hist[ch],
+                            taps, t0_k_live[ch], 0);
+    }
 }
 
 unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
@@ -111,10 +122,14 @@ unsigned csd_eq_t0_handoff(unsigned l, unsigned r)
 static volatile unsigned t0_cur_hz     = 0u;
 static volatile unsigned t0_pending_hz = 0u;
 static volatile unsigned t0_rate_dirty = 0u;
+unsigned csd_eq_t0_watch = 0u;
 
 void csd_eq_t0_set_rate(unsigned hz)
 {
     if (hz == 0u || hz == t0_cur_hz) return;
+    /* DoP is only legal/used at the high-rate carriers; keep the worker fast
+     * path completely free of DoP work at 44.1-96 kHz and at fragile 384 kHz. */
+    csd_eq_t0_watch = (hz == 176400u || hz == 192000u || hz == 352800u) ? 1u : 0u;
     /* Do NOT wipe the kernel here: notify AudioHwRemoteTile0 to reload the
      * persisted kernel for the new sample rate from QSPI flash. */
     t0_cur_hz = hz;
@@ -255,39 +270,78 @@ void csd_eq_t0_poll_config(unsigned ch)
     }
 }
 
+unsigned csd_eq_t0_step_dop(unsigned ch)
+{
+    if (!t0_engaged) return 0u;
+    unsigned rd = t0_rd[ch];
+    if (rd == t0_wr_pub) return 0u;
+    unsigned slot = rd & CSD_T0_RING_MASK;
+    int32_t x = (int32_t)t0_rin[slot][ch];
+
+    t0_dop_state_t *d = &t0_dop_st[ch];
+    unsigned m = t0_dop_marker((unsigned)x);
+    if (m != 0u &&
+        t0_dop_marker((unsigned)t0_rin[slot][ch ^ 1u]) != m) {
+        m = 0u;
+    }
+    if (m == 0u) {
+        if (d->bypass) {
+            d->cnt = 0u;
+            d->expect = 0u;
+            if (++d->leave >= 8u) {
+                d->bypass = 0u;
+                d->leave = 0u;
+                t0_dop_restart(ch);
+            }
+        } else if (d->cnt != 0u) {
+            d->cnt = 0u;
+            d->expect = 0u;
+        }
+    } else if (d->bypass) {
+        unsigned expect = d->expect ? d->expect : 0x05u;
+        if (m == expect) {
+            d->expect = expect ^ 0xFFu;
+            d->leave = 0u;
+        } else {
+            d->expect = 0u;
+            if (++d->leave >= 8u) {
+                d->bypass = 0u;
+                d->leave = 0u;
+                d->cnt = 0u;
+                t0_dop_restart(ch);
+            }
+        }
+    } else {
+        unsigned expect = d->expect ? d->expect : 0x05u;
+        if (m == expect) {
+            d->expect = expect ^ 0xFFu;
+            if (++d->cnt >= 4u) d->bypass = 1u;
+        } else {
+            d->cnt = 0u;
+            d->expect = 0u;
+        }
+    }
+
+    if (!d->bypass && t0_ready[ch]) {
+        x = filter_fir_s32(&t0_fir_vpu[ch], x);
+    }
+    t0_rout[slot][ch] = (int)x;
+    rd++;
+    t0_rd[ch] = rd;
+    t0_done[ch] = rd;
+    return 1u;
+}
+
+/* Fast path used at every rate where DoP cannot occur: identical to the
+ * pre-DoP worker body (zero extra work at 96 kHz/4096 taps and 384 kHz). */
 unsigned csd_eq_t0_step(unsigned ch)
 {
     if (!t0_engaged) return 0u;
     unsigned rd = t0_rd[ch];
     if (rd == t0_wr_pub) return 0u;
     unsigned slot = rd & CSD_T0_RING_MASK;
-    int32_t x  = (int32_t)t0_rin[slot][ch];
-    int32_t xo = (int32_t)t0_rin[slot][ch ^ 1u];
-
-    t0_dop_state_t *d = &t0_dop_st[ch];
-    unsigned m = t0_dop_marker((unsigned)x);
-    if (m == 0u || t0_dop_marker((unsigned)xo) != m) m = 0u;
-    unsigned expect = d->expect ? d->expect : 0x05u;
-    if (m == expect) {
-        d->expect = expect ^ 0xFFu;
-        d->leave = 0u;
-        if (d->cnt < 4u && ++d->cnt >= 4u) d->bypass = 1u;
-    } else {
-        d->cnt = 0u;
-        d->expect = 0x05u;
-        if (d->bypass && ++d->leave >= 8u) {
-            d->bypass = 0u;
-            d->leave = 0u;
-            unsigned taps = t0_live_taps[ch];
-            if (t0_ready[ch] && taps > 0u && taps <= CSD_KERNEL_MAX_TAPS) {
-                memset(t0_fir_hist[ch], 0, sizeof t0_fir_hist[ch]);
-                filter_fir_s32_init(&t0_fir_vpu[ch], t0_fir_hist[ch],
-                                    taps, t0_k_live[ch], 0);
-            }
-        }
-    }
-
-    if (!d->bypass && t0_ready[ch]) {
+    int32_t x = (int32_t)t0_rin[slot][ch];
+    if (t0_ready[ch]) {
         x = filter_fir_s32(&t0_fir_vpu[ch], x);
     }
     t0_rout[slot][ch] = (int)x;

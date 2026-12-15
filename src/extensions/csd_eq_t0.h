@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 extern unsigned csd_eq_t0_stage_r;
+extern unsigned csd_eq_t0_watch;
 unsigned csd_eq_t0_handoff(unsigned l, unsigned r);
 void csd_eq_t0_set_rate(unsigned hz);
 unsigned csd_eq_t0_poll_rate_change(void);
@@ -32,6 +33,7 @@ int  csd_eq_t0_get_vol_off_db8(void);
 
 void csd_eq_t0_poll_config(unsigned ch);
 unsigned csd_eq_t0_step(unsigned ch);
+unsigned csd_eq_t0_step_dop(unsigned ch);
 unsigned csd_eq_t0_is_engaged(void);
 
 #ifdef __cplusplus
