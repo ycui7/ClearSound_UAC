@@ -77,3 +77,14 @@ int csd_vol_mb_read_dl(unsigned ch)
 unsigned csd_vol_mb_posts(void)  { return mb_posts;   }
 unsigned csd_vol_mb_drains(void) { return mb_drains;  }
 void csd_vol_mb_note_drain(void) { mb_drains++;       }
+
+static volatile unsigned t0_stream_active  = 0u;
+static volatile unsigned t0_pre_reboot_req = 0u;
+static volatile unsigned t0_pre_reboot_ack = 0u;
+
+void     csd_t0_set_stream_active(unsigned active) { t0_stream_active  = active ? 1u : 0u; }
+unsigned csd_t0_get_stream_active(void)            { return t0_stream_active; }
+void     csd_t0_set_pre_reboot_req(unsigned req)   { t0_pre_reboot_req = req ? 1u : 0u; }
+unsigned csd_t0_get_pre_reboot_req(void)           { return t0_pre_reboot_req; }
+void     csd_t0_set_pre_reboot_ack(unsigned ack)   { t0_pre_reboot_ack = ack ? 1u : 0u; }
+unsigned csd_t0_get_pre_reboot_ack(void)           { return t0_pre_reboot_ack; }

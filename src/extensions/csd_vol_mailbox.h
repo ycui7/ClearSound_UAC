@@ -62,6 +62,14 @@ unsigned csd_vol_mb_posts(void);
 unsigned csd_vol_mb_drains(void);
 void     csd_vol_mb_note_drain(void);
 
+/* ---- tile[0] volatile cross-core flags (ep0/DFU -> AudioHwRemoteTile0) ---- */
+void     csd_t0_set_stream_active(unsigned active);
+unsigned csd_t0_get_stream_active(void);
+void     csd_t0_set_pre_reboot_req(unsigned req);
+unsigned csd_t0_get_pre_reboot_req(void);
+void     csd_t0_set_pre_reboot_ack(unsigned ack);
+unsigned csd_t0_get_pre_reboot_ack(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -159,6 +159,12 @@ static inline volatile int32_t *t0_k_bank(unsigned sel)
     return sel ? t0_k_word_b : t0_k_word;
 }
 
+static inline unsigned t0_k_fill_sel(void)
+{
+    if (t0_k_ws == t0_k_pub) t0_k_ws ^= 1u;
+    return t0_k_ws;
+}
+
 /* Publish the bank currently being filled, then switch the fill bank. Always
  * called on the single control writer; workers snapshot t0_k_pub after they
  * observe the new sequence number. */
@@ -175,7 +181,7 @@ static void t0_k_publish(unsigned taps, unsigned en)
 void csd_eq_t0_reload_from_flash(unsigned hz)
 {
     unsigned taps = 0u;
-    volatile int32_t *dst = t0_k_bank(t0_k_ws);
+    volatile int32_t *dst = t0_k_bank(t0_k_fill_sel());
     if (csd_eq_flash_load(hz, &taps, (int *)dst, CSD_KERNEL_MAX_TAPS)) {
         t0_eq_vol_off_db8 = csd_eq_flash_get_vol_off_db8();
         csd_eq_t0_coef_commit(taps);
@@ -222,7 +228,7 @@ void csd_eq_t0_set_dsd(unsigned dsd)
 void csd_eq_t0_coef_write(unsigned idx, int val)
 {
     if (idx < CSD_KERNEL_MAX_TAPS) {
-        volatile int32_t *dst = t0_k_bank(t0_k_ws);
+        volatile int32_t *dst = t0_k_bank(t0_k_fill_sel());
         dst[idx] = (int32_t)val;
     }
 }
@@ -328,9 +334,8 @@ unsigned csd_eq_t0_step_dop(unsigned ch)
             d->expect = 0u;
         }
     } else if (d->bypass) {
-        unsigned expect = d->expect ? d->expect : 0x05u;
-        if (m == expect) {
-            d->expect = expect ^ 0xFFu;
+        if (d->expect == 0u || m == d->expect) {
+            d->expect = m ^ 0xFFu;
             d->leave = 0u;
         } else {
             d->expect = 0u;
@@ -342,13 +347,12 @@ unsigned csd_eq_t0_step_dop(unsigned ch)
             }
         }
     } else {
-        unsigned expect = d->expect ? d->expect : 0x05u;
-        if (m == expect) {
-            d->expect = expect ^ 0xFFu;
+        if (d->expect == 0u || m == d->expect) {
+            d->expect = m ^ 0xFFu;
             if (++d->cnt >= 4u) d->bypass = 1u;
         } else {
-            d->cnt = 0u;
-            d->expect = 0u;
+            d->cnt = 1u;
+            d->expect = m ^ 0xFFu;
         }
     }
 

@@ -247,11 +247,7 @@ static unsigned led_tier   = 0;      /* last rate tier */
 /* Last 8D reset word requested by GPIO_WR bank 0; the renderer ORs LED bits
  * on top of it so both intents compose inside the one writer task. */
 static unsigned gpio_8d_reset = 0u;   /* boot: codec held in reset, AMP off */
-/* DFU pre-reboot handshake between the tile[0] DFU task hook and the
- * AudioHwRemoteTile0 codec server: hook sets req, waits briefly for ack. */
-static unsigned g_pre_reboot_req = 0u;
-static unsigned g_pre_reboot_ack = 0u;
-static unsigned g_boot_ticks = 0u;   /* ms since tile[0] server start, capped */
+static unsigned g_boot_ticks = 0u;    /* ms since tile[0] server start, capped */
 
 /* One writer for all four LED ports: render the current display state. */
 static void led_write_words(unsigned v4f, unsigned v4e, unsigned v8d, unsigned d3g)
@@ -347,25 +343,20 @@ static inline void ES9219Q_PLL_REGWRITE(unsigned reg, unsigned val, client inter
  * Turns it off when the host stops the stream or resets the bus. */
 void UserAudioStreamState(int inputActive, int outputActive)
 {
-    if ((inputActive || outputActive) && g_boot_ticks > 1500u)
-        gpio_8d_reset |= 0x20u;
-    else
-        gpio_8d_reset &= ~0x20u;
-    led_render();
+    /* Publish stream state to AudioHwRemoteTile0 (sole owner of gpio_8d_reset
+     * and LED/codec-reset ports) via volatile tile[0] mailbox flag. */
+    csd_t0_set_stream_active((inputActive || outputActive) ? 1u : 0u);
 }
 
 void xua_user_pre_reboot(void)
 {
-    gpio_8d_reset = 0u;
-    led_render();
-    /* Also ask the codec server to assert the ES9219Q system mute (fast ramp)
-     * and wait for it, so the codec stays silent even if the amp pin floats
-     * high during the DFU bootloader / next boot. */
-    g_pre_reboot_req = 1u;
+    /* Hand off AMP_EN off + codec reset + fast ES9219Q mute to the sole port
+     * and I2C owner (AudioHwRemoteTile0) via volatile handshake flags. */
+    csd_t0_set_pre_reboot_req(1u);
     timer t;
     unsigned t0, tn;
     t :> t0;
-    while (!g_pre_reboot_ack) {
+    while (!csd_t0_get_pre_reboot_ack()) {
         t :> tn;
         if ((int)(tn - t0) > 5000000) break;      /* 50 ms ceiling */
     }
@@ -922,14 +913,22 @@ static void pw_execute_cmd(unsigned cmd, client interface i2c_master_if i2c)
             case vol_mb_tmr when timerafter(vol_mb_now) :> void:
             {
                 if (g_boot_ticks < 100000u) g_boot_ticks++;
-                if (g_pre_reboot_req && !g_pre_reboot_ack) {
+                if (csd_t0_get_pre_reboot_req() && !csd_t0_get_pre_reboot_ack()) {
+                    gpio_8d_reset = 0u;
+                    led_render();
                     unsigned r6 = 0u;
                     ES9219Q_REGREAD (ES9219Q_DOP_N_VOL_RAMP_RATE, r6, i2c);
                     ES9219Q_REGWRITE(ES9219Q_DOP_N_VOL_RAMP_RATE,
                                      (r6 & ~7u) | 7u, i2c);
                     csd_reg7_write(ES9219Q_MUTE, i2c);
                     delay_milliseconds(25);
-                    g_pre_reboot_ack = 1u;
+                    csd_t0_set_pre_reboot_ack(1u);
+                } else if (!csd_t0_get_pre_reboot_req()) {
+                    unsigned amp_want = (csd_t0_get_stream_active() && g_boot_ticks > 1500u) ? 0x20u : 0u;
+                    if ((gpio_8d_reset & 0x20u) != amp_want) {
+                        gpio_8d_reset = (gpio_8d_reset & ~0x20u) | amp_want;
+                        led_render();
+                    }
                 }
                 unsigned s = csd_vol_mb_seq_mute();
                 if (s != mb_seen_mute) {

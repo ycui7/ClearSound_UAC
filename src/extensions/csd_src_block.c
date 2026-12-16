@@ -1250,7 +1250,7 @@ void csd_src_feed(int l, int r)
             s_pc = (p << 1) | c;
             fd_block_fir_compute(src_scratch, &src_data[0][c], &src_filter[p]);
             /* dp144 REVERT: compute-output latch, same boundary gate. */
-            if (p == 0u && s_probe_feedoff
+            if (c == 0u && p == 0u && s_probe_feedoff
                 && s_probe_bnd_done < 2u) {
                 const unsigned bk = s_probe_bnd_done;
                 const int32_t *sv = &src_scratch[s_probe_bnd_fa[bk]];
