@@ -13,6 +13,7 @@ Usage:
 """
 import argparse
 import base64
+import tempfile
 import os
 import subprocess
 import sys
@@ -272,6 +273,7 @@ def reg08_eq_filt_vol_offset_and_persist(scpi, dac, src_enabled=True):
     try:
         if src_enabled:
             scpi.send("SRC:STATe 0")
+        _play_raw(dac, 48000, 0.2, freq_hz=0.0)
         scpi.send("EQ:FILTer:CLEar")
         scpi.send('EQ:FILTer:ADD "Preamp: -3.0 dB"')
         scpi.send('EQ:FILTer:ADD "Filter 1: ON LSC Fc 100 Hz Gain 3.0 dB Q 0.500"')
