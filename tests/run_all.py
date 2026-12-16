@@ -135,7 +135,7 @@ def main():
             print(f"**Subtotal**: {len(fgen_res) - len(fgen_fails)}/{len(fgen_res)} PASSED")
             all_ok &= (len(fgen_fails) == 0)
 
-        if all_ok and not args.no_fault_check and args.only is None:
+        if not args.no_fault_check and args.only is None:
             print("\n### Negative / Fault-Injection & Mixer Gain Self-Test\n")
             faults = bp_suite.run_fault_checks(scpi, args.dac, src_enabled=is_800m)
             faults += acoustic_suite.run_fault_checks(scpi, args.dac, args.mic)
@@ -143,8 +143,6 @@ def main():
             for name, ok, status in faults:
                 print(f"- {name}: **{status}**")
                 all_ok &= ok
-        elif not all_ok:
-            print("\nSkipping fault-injection self-test because functional cases failed.")
 
         scpi.send("DIAG:SRC:PHASE 8")
         if is_800m:

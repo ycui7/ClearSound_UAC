@@ -139,22 +139,27 @@ def reg05_mclk_change_no_pop(scpi, dac, mic, src_enabled=True):
     """REG-05: MCLK change (48k <-> 44.1k) must not emit >+8 dB HPF>2kHz pop over ambient floor."""
     if src_enabled:
         scpi.send("SRC:STATe 0")
-    wav_path = "/tmp/reg05_mclk_pop.wav"
-    rec = subprocess.Popen(
-        ["arecord", "-D", mic, "-f", "S32_LE", "-r", "48000", "-c", "1", "-d", "4", wav_path],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    time.sleep(0.4)
-    ev_times = []
-    t0 = time.time()
-    for rate in [48000, 44100, 48000, 44100]:
-        ev_times.append(time.time() - t0 + 0.4)
-        _play_raw(dac, rate, 0.35, freq_hz=0.0)
-        time.sleep(0.15)
-    rec.wait()
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        wav_path = tf.name
+    try:
+        rec = subprocess.Popen(
+            ["arecord", "-D", mic, "-f", "S32_LE", "-r", "48000", "-c", "1", "-d", "4", wav_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.4)
+        ev_times = []
+        t0 = time.time()
+        for rate in [48000, 44100, 48000, 44100]:
+            ev_times.append(time.time() - t0 + 0.4)
+            _play_raw(dac, rate, 0.35, freq_hz=0.0)
+            time.sleep(0.15)
+        rec.wait()
 
-    with wave.open(wav_path, "rb") as w:
-        raw = w.readframes(w.getnframes())
+        with wave.open(wav_path, "rb") as w:
+            raw = w.readframes(w.getnframes())
+    finally:
+        if os.path.exists(wav_path):
+            os.unlink(wav_path)
     x = np.frombuffer(raw, dtype=np.int32).astype(np.float64) / 2147483648.0
     X = np.fft.rfft(x)
     f = np.fft.rfftfreq(len(x), 1.0 / 48000.0)
@@ -191,23 +196,28 @@ def _measure_wire_rms(dac, rate=48000):
     st = np.empty(n * 2, dtype=np.int32)
     st[0::2] = s
     st[1::2] = s
-    raw_path = "/tmp/reg07_tone.raw"
-    wav_path = "/tmp/reg07_wire.wav"
-    with open(raw_path, "wb") as f:
-        f.write(st.tobytes())
-
-    p = subprocess.Popen(
-        ["aplay", "-D", dac, "-f", "S32_LE", "-r", str(rate), "-c", "2", "-t", "raw", "-q", raw_path],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    time.sleep(0.25)
-    subprocess.run(
-        ["arecord", "-D", dac, "-f", "S32_LE", "-r", str(rate), "-c", "2", "-d", "1", wav_path],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    p.wait()
-    with wave.open(wav_path, "rb") as w:
-        raw = w.readframes(w.getnframes())
+    with tempfile.NamedTemporaryFile(suffix=".raw", delete=False) as tf:
+        raw_path = tf.name
+        tf.write(st.tobytes())
+    wav_path = raw_path + ".wav"
+    try:
+        p = subprocess.Popen(
+            ["aplay", "-D", dac, "-f", "S32_LE", "-r", str(rate), "-c", "2", "-t", "raw", "-q", raw_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.25)
+        subprocess.run(
+            ["arecord", "-D", dac, "-f", "S32_LE", "-r", str(rate), "-c", "2", "-d", "1", wav_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True,
+        )
+        p.wait()
+        with wave.open(wav_path, "rb") as w:
+            raw = w.readframes(w.getnframes())
+    finally:
+        for fp in (raw_path, wav_path):
+            if os.path.exists(fp):
+                os.unlink(fp)
     x = np.frombuffer(raw, dtype=np.int32).astype(np.float64).reshape(-1, 2) / 2147483648.0
     seg = x[int(0.15 * rate):int(0.65 * rate), 0]
     return 20.0 * np.log10(float(np.sqrt(np.mean(seg ** 2))) + 1e-12)
@@ -256,6 +266,42 @@ def reg07_usb_volume_split(scpi, dac, src_enabled=True):
         subprocess.run(["amixer", "-c", card, "cset", "numid=5", "192,192"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def reg08_eq_filt_vol_offset_and_persist(scpi, dac, src_enabled=True):
+    """REG-08: Verify EQ:FILTer:* synthesis, 1 kHz DAC volume offset (+3 dB), and SYSTem:SAVe/RESet."""
+    card = dac.split(":")[1].split(",")[0] if ":" in dac else "2"
+    try:
+        if src_enabled:
+            scpi.send("SRC:STATe 0")
+        scpi.send("EQ:FILTer:CLEar")
+        scpi.send('EQ:FILTer:ADD "Preamp: -3.0 dB"')
+        scpi.send('EQ:FILTer:ADD "Filter 1: ON LSC Fc 100 Hz Gain 3.0 dB Q 0.500"')
+        scpi.send("EQ:FILTer:PHASe LIN")
+        scpi.send("EQ:FILTer:APPLy 48000")
+        time.sleep(1.2)
+
+        subprocess.run(["amixer", "-c", card, "cset", "numid=6", "144"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        scpi.send("EQ:STATe 0"); time.sleep(0.15)
+        r3_0, r15_0 = _reg_read(scpi, 0x03), _reg_read(scpi, 0x0F)
+        db_0 = -(r3_0 & 0x1F) - 0.5 * r15_0
+
+        scpi.send("EQ:STATe 1"); time.sleep(0.15)
+        r3_1, r15_1 = _reg_read(scpi, 0x03), _reg_read(scpi, 0x0F)
+        db_1 = -(r3_1 & 0x1F) - 0.5 * r15_1
+        vol_delta = db_1 - db_0
+
+        scpi.send("SYSTem:SAVe"); time.sleep(0.3)
+        sav1 = scpi.query("SYSTem:SAVe?").strip()
+        scpi.send("SYSTem:RESet"); time.sleep(0.3)
+        sav0 = scpi.query("SYSTem:SAVe?").strip()
+
+        ok = (2.5 <= vol_delta <= 3.5) and (sav1 == "1,0,1") and (sav0 == "0,0,0")
+        return ok, f"vol_delta={vol_delta:+.1f}dB (exp +3.0), save={sav1}, reset={sav0}"
+    finally:
+        scpi.send("EQ:STATe 0")
+        subprocess.run(["amixer", "-c", card, "cset", "numid=6", "192"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def run_suite(scpi, dac="hw:4,0", mic="plughw:3,0", src_enabled=True, allow_dirty=False):
     results = []
     checks = [
@@ -265,6 +311,7 @@ def run_suite(scpi, dac="hw:4,0", mic="plughw:3,0", src_enabled=True, allow_dirt
         ("REG-04: IDLE Power-Save Wake + fs Change", lambda: reg04_idle_wake_immediate_audio(scpi, dac, src_enabled)),
         ("REG-05: MCLK-Change Pop Suppression", lambda: reg05_mclk_change_no_pop(scpi, dac, mic, src_enabled)),
         ("REG-07: USB Master(DAC) vs Speaker(Mixer) Split", lambda: reg07_usb_volume_split(scpi, dac, src_enabled)),
+        ("REG-08: EQ:FILTer:* + 1kHz Vol Offset + SYSTem:SAVe/RESet", lambda: reg08_eq_filt_vol_offset_and_persist(scpi, dac, src_enabled)),
     ]
     if not allow_dirty:
         checks.append(("REG-06: Clean Firmware Version (no -dirty)", lambda: reg06_no_dirty_version(scpi)))
